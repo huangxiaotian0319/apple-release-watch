@@ -1,0 +1,13 @@
+{
+	"admin/services/apple-release-watch": {
+		"title": "Apple 更新监控",
+		"order": 95,
+		"action": {
+			"type": "view",
+			"path": "apple-release-watch"
+		},
+		"depends": {
+			"acl": [ "luci-app-apple-release-watch" ]
+		}
+	}
+}
