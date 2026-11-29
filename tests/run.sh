@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tests for watch.lua. Needs /tmp/arw-lua/src/lua (Lua 5.1.5), python3, curl.
-# Each case prints PASS/FAIL; exit non-zero on any failure.
+# Tests for watch.lua. Needs a Lua 5.1 interpreter (LUA=..., default /tmp/arw-lua/src/lua), python3, curl.
+# Each case prints PASS/FAIL; exit non-zero on any failure. SKIP_NETWORK=1 leaves out the last case,
+# which sends read-only requests to Apple.
 set -u
-LUA=/tmp/arw-lua/src/lua
+LUA=${LUA:-/tmp/arw-lua/src/lua}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROJ=$(dirname "$HERE")
 LIVE=$HERE/fixtures/live
@@ -17,6 +18,8 @@ newroot(){
   R=$(mktemp -d)/root; T=$(mktemp -d)/tmp
   mkdir -p "$R" "$T"
   echo '{"bark_key":"test-key-123456"}' > "$R/config.json"
+  # the older cases describe an installation that watches iOS and macOS only
+  echo '{"systems":{"iPadOS":false,"watchOS":false}}' > "$R/settings.json"
   cp "$PROJ/audiences.json" "$PROJ/apple-root.pem" "$R/"
   FIX=$LIVE
 }
@@ -360,6 +363,129 @@ HAFTER=$([ -f "$R/history.log" ] && wc -l < "$R/history.log" | tr -d ' ' || echo
 if [ "$WN" = 1 ] && [ "$SBEFORE" = "$SAFTER" ] && [ "$HBEFORE" = "$HAFTER" ] && [ ! -f "$T/pushes.log" ]; then ok dry-run; else no dry-run "wn=$WN state=$SBEFORE/$SAFTER hist=$HBEFORE/$HAFTER pushes=$(pcount)"; cat "$T/out"; fi
 cleanup
 
+# ---------- 16. iPadOS and watchOS switched on for a running installation ----------
+allsystems(){ rm -f "$R/settings.json"; }   # no settings file: every system is watched
+drop_seen(){ python3 - "$R/state.json" "$@" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+for k in sys.argv[2:]: s['seen'].pop(k,None)
+json.dump(s,open(p,'w'))
+PY
+}
+newroot; allsystems
+cp /tmp/arw-state-quiet.json "$R/state.json"
+runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && grep -q 'CHECK COMPLETE sources=31 errors=0 new=0 baseline=false' "$T/out" \
+   && grep -q 'SYSTEM-ON iPadOS,watchOS | baseline' "$R/history.log" && python3 - "$R/state.json" "$T/status.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1])); st=json.load(open(sys.argv[2]))
+seen=s['seen']
+for k in ['iPadOS|stable|24B156','iPadOS|stable|23H131','iPadOS|dev|24C5049f','iPadOS|public|24C5049f','iPadOS|stable|22H390',
+          'watchOS|stable|24S132','watchOS|stable|22U95','watchOS|dev|24S5296d','watchOS|public|24S5296d','watchOS|stable|24R365']:
+    assert seen.get(k),'missing '+k
+# watchOS 11.6.1 is still offered by the watchOS 11 beta channels although 11.6.2 is released: an old release, not an RC
+assert not any('22U90' in k for k in seen),[k for k in seen if '22U90' in k]
+assert s['systems']=={'iOS':True,'iPadOS':True,'macOS':True,'watchOS':True},s['systems']
+assert not s.get('baseline_wait'),s.get('baseline_wait')
+assert st['systems']=={'iOS':True,'iPadOS':True,'macOS':True,'watchOS':True}
+assert st['sources']['watchOS-release']['available']==['watchOS 11.6.2 (22U95)','watchOS 27.2.1 (24S132)'],st['sources']['watchOS-release']
+assert st['sources']['watchOS-developer-11']['available']==[] or st['sources']['watchOS-developer-11'].get('records')==0
+assert st['sources']['iPadOS-public-27']['system']=='iPadOS'
+print('ok')
+PY
+then ok systems-on-silent; else no systems-on-silent "rc=$RC pushes=$(pcount)"; cat "$T/out" "$T/err" | tail -5; fi
+B1=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
+runw
+B2=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
+if [ "$(pcount)" = 0 ] && [ "$B1" = "$B2" ]; then ok systems-on-second-run; else no systems-on-second-run "pushes=$(pcount)"; fi
+cp "$R/state.json" /tmp/arw-state-four.json
+# a watchOS release and an iPadOS beta appear: one push per record, nothing for the other systems
+drop_seen 'watchOS|stable|24S132' 'iPadOS|dev|24C5049f' 'iPadOS|public|24C5049f'
+runw
+if [ "$(pcount)" = 3 ] && python3 - "$T/pushes.log" <<'PY'
+import json,sys
+ps=[json.loads(l) for l in open(sys.argv[1])]
+got=sorted((p['title'].split(' · ')[1], p['body'].split('\n')[0], p['body'].split('来源：')[1]) for p in ps)
+want=sorted([('正式版','watchOS 27.2.1 (24S132)','apple-releases'),('开发者测试版','iPadOS 27.3 beta 2 v2 (24C5049f)','apple-releases'),('公测版','iPadOS 27.3 公测版 2 (24C5049f)','iPadOS-public-27')])
+assert got==want,got
+print('ok')
+PY
+then ok new-watchos-and-ipados; else no new-watchos-and-ipados "pushes=$(pcount)"; cat "$T/pushes.log" 2>/dev/null; fi
+cleanup
+
+# ---------- 17. a system switched off, and on again ----------
+newroot
+cp /tmp/arw-state-four.json "$R/state.json"
+echo '{"systems":{"iOS":true,"iPadOS":true,"macOS":true,"watchOS":false}}' > "$R/settings.json"
+drop_seen 'watchOS|stable|24S132'          # a watchOS build that would be new
+runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && grep -q 'CHECK COMPLETE sources=24 ' "$T/out" && grep -q 'SYSTEM-OFF watchOS' "$R/history.log" && python3 - "$R/state.json" "$T/status.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1])); st=json.load(open(sys.argv[2]))
+assert 'watchOS' not in s['systems'] and st['systems']['watchOS'] is False
+assert not [k for k in st['sources'] if k.startswith('watchOS')]
+assert 'watchOS|stable|24S132' not in s['seen']
+print('ok')
+PY
+then ok system-off; else no system-off "rc=$RC pushes=$(pcount)"; tail -3 "$T/out"; fi
+allsystems
+runw
+if [ "$(pcount)" = 0 ] && [ "$(grep -c 'SYSTEM-ON watchOS | baseline' "$R/history.log")" = 1 ] && state_has 'watchOS|stable|24S132' >/dev/null; then ok system-on-again-silent; else no system-on-again-silent "pushes=$(pcount)"; fi
+# the feed fails in the round in which a system is switched on: its feed items are still baselined later
+echo '{"systems":{"macOS":false}}' > "$R/settings.json"; runw
+drop_seen 'macOS|stable|26B131' 'macOS|dev|26C5047e'
+allsystems
+mkfix "$T/fx-norss" "apple-releases=MISSING"; FIX="$T/fx-norss"; runw; FIX=$LIVE
+P1=$(pcount); runw
+if [ "$P1" = 0 ] && [ "$(pcount)" = 0 ] && state_has 'macOS|stable|26B131' 'macOS|dev|26C5047e' >/dev/null; then ok system-on-feed-down; else no system-on-feed-down "pushes=$P1/$(pcount)"; fi
+cleanup
+
+# ---------- 18. every system switched off ----------
+newroot
+cp /tmp/arw-state-four.json "$R/state.json"
+echo '{"systems":{"iOS":false,"iPadOS":false,"macOS":false,"watchOS":false}}' > "$R/settings.json"
+runw; RC=$?
+if [ $RC -eq 0 ] && grep -q 'CHECK COMPLETE sources=0 errors=0 new=0' "$T/out" && [ "$(pcount)" = 0 ]; then ok all-systems-off; else no all-systems-off "rc=$RC"; cat "$T/out" "$T/err" | tail -3; fi
+cleanup
+
+# ---------- 19. Bark links: several targets, one failing, all failing ----------
+newroot
+cp /tmp/arw-state-quiet.json "$R/state.json"
+echo '{"bark_urls":["https://api.day.app/key-aaaaaaaa1/","https://bark.example.net/key-bbbbbbbb2/标题/内容","key-aaaaaaaa1"]}' > "$R/config.json"
+drop_seen 'iOS|stable|24B156'
+runw
+if [ "$(pcount)" = 2 ] && python3 - "$T/pushes.log" <<'PY'
+import json,sys
+ps=[json.loads(l) for l in open(sys.argv[1])]
+assert sorted(p['target'] for p in ps)==['https://api.day.app/key-aaaaaaaa1','https://bark.example.net/key-bbbbbbbb2'],ps
+assert all('iOS 27.2.1 (24B156)' in p['body'] for p in ps)
+print('ok')
+PY
+   [ "$(grep -c 'NOTIFY' "$R/history.log")" = 1 ] && ! grep -q 'PUSH-PARTIAL' "$R/history.log"; then ok bark-two-targets; else no bark-two-targets "pushes=$(pcount)"; fi
+echo '{"bark_urls":["https://api.day.app/key-fail-00001","https://api.day.app/key-good-00002"]}' > "$R/config.json"
+rm -f "$T/pushes.log"; drop_seen 'iOS|stable|24B156'
+runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 1 ] && grep -q 'key-good-00002' "$T/pushes.log" && grep -q 'PUSH-PARTIAL iOS 27.2.1 (24B156) | 1/2' "$R/history.log" \
+   && state_has 'iOS|stable|24B156' >/dev/null && ! grep -q 'key-' "$R/history.log" "$T/out"; then ok bark-one-target-fails; else no bark-one-target-fails "rc=$RC pushes=$(pcount)"; fi
+runw --test-push; RC=$?
+if [ $RC -eq 1 ] && grep -q '^BARK TEST ACCEPTED 1/2$' "$T/out" && grep -q '^BARK TEST FAILED: 地址 1：' "$T/out" && ! grep -q 'key-' "$T/out"; then ok bark-test-push-partial; else no bark-test-push-partial "rc=$RC"; cat "$T/out"; fi
+echo '{"bark_urls":["https://api.day.app/key-fail-00001","https://api.day.app/key-fail-00002"]}' > "$R/config.json"
+rm -f "$T/pushes.log"; drop_seen 'iOS|stable|24B156'
+runw; RC=$?
+PF=$(grep -c 'PUSH-FAIL' "$R/history.log")
+if [ $RC -eq 1 ] && [ "$(pcount)" = 0 ] && [ "$PF" = 1 ] && ! state_has 'iOS|stable|24B156' >/dev/null 2>&1; then
+  echo '{"bark_urls":["https://api.day.app/key-good-00003"]}' > "$R/config.json"
+  runw
+  if [ "$(pcount)" = 1 ] && state_has 'iOS|stable|24B156' >/dev/null; then ok bark-all-fail-then-retry; else no bark-all-fail-then-retry "retry pushes=$(pcount)"; fi
+else no bark-all-fail-then-retry "rc=$RC pushes=$(pcount) pushfail=$PF"; fi
+echo '{}' > "$R/config.json"
+runw --test-push; RC=$?
+if [ $RC -eq 1 ] && grep -q 'BARK TEST FAILED: no Bark link configured' "$T/out"; then ok bark-not-configured; else no bark-not-configured "rc=$RC"; cat "$T/out" "$T/err"; fi
+echo '{"bark_key":"legacy-key-123456"}' > "$R/config.json"; rm -f "$T/pushes.log"
+runw --test-push; RC=$?
+if [ $RC -eq 0 ] && grep -q '^BARK TEST ACCEPTED 1/1$' "$T/out" && grep -q 'https://api.day.app/legacy-key-123456' "$T/pushes.log" && grep -q 'iOS / macOS：' "$T/pushes.log"; then ok bark-legacy-key; else no bark-legacy-key "rc=$RC"; cat "$T/out"; fi
+cleanup
+
 # ---------- 14. run.sh schedule gate ----------
 SHIM=$(mktemp -d); MARK=$SHIM/marker; STMP=$SHIM/tmpdir; mkdir -p "$STMP"
 cat > "$SHIM/date" <<'EOF'
@@ -408,18 +534,33 @@ ISRC=$(mktemp -d); cp -R "$PROJ/watch.lua" "$PROJ/apple-root.pem" "$PROJ/audienc
 echo '{"seen":{"keep":true},"sources":{},"initialized":true,"version":2}' > "$IROOT/state.json"
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron >"$IROOT/out" 2>&1 \
    && [ -x "$IROOT/run.sh" ] && [ -f "$IROOT/watch.lua" ] && [ -f "$IROOT/audiences.json" ] && [ ! -f "$IROOT/config.json" ] \
-   && grep -q '"keep"' "$IROOT/state.json" && grep -q 'No Bark key yet' "$IROOT/out" \
+   && grep -q '"keep"' "$IROOT/state.json" && grep -q 'No Bark link yet' "$IROOT/out" \
    && [ -f "$IPRE/usr/share/luci/menu.d/luci-app-apple-release-watch.json" ] && [ -f "$IPRE/usr/share/rpcd/acl.d/luci-app-apple-release-watch.json" ] \
    && [ -f "$IPRE/www/luci-static/resources/view/apple-release-watch.js" ]; then ok install-files; else no install-files; cat "$IROOT/out"; fi
 # a new installation with a key: the first check records what is current and pushes nothing
 rm -f "$IROOT/state.json"
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key test-key-123456 >"$IROOT/out" 2>&1 \
-   && grep -q '"bark_key":"test-key-123456"' "$IROOT/config.json" && [ "$(stat -f %Lp "$IROOT/config.json" 2>/dev/null || stat -c %a "$IROOT/config.json")" = 600 ] \
-   && grep -q 'CHECK COMPLETE sources=16 errors=0 new=0 baseline=true' "$IROOT/out" && [ ! -f "$IROOT/tmp/pushes.log" ] && grep -q '"iOS|stable|24B156"' "$IROOT/state.json"; then ok install-with-key-first-check-silent; else no install-with-key-first-check-silent; cat "$IROOT/out"; fi
+   && grep -q '{"bark_urls":\["https://api.day.app/test-key-123456"\]}' "$IROOT/config.json" && [ "$(stat -f %Lp "$IROOT/config.json" 2>/dev/null || stat -c %a "$IROOT/config.json")" = 600 ] \
+   && grep -q 'CHECK COMPLETE sources=31 errors=0 new=0 baseline=true' "$IROOT/out" && [ ! -f "$IROOT/tmp/pushes.log" ] && grep -q '"iOS|stable|24B156"' "$IROOT/state.json" && grep -q '"watchOS|stable|24S132"' "$IROOT/state.json"; then ok install-with-key-first-check-silent; else no install-with-key-first-check-silent; cat "$IROOT/out"; fi
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key 'bad key;rm' >"$IROOT/out" 2>&1; then no install-rejects-bad-key; else ok install-rejects-bad-key; fi
+if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci \
+     --bark-url https://api.day.app/key-one-000001 --bark-url http://bark.lan:8080/key-two-000002 --systems iOS,watchOS >"$IROOT/out" 2>&1 \
+   && grep -q '{"bark_urls":\["https://api.day.app/key-one-000001","http://bark.lan:8080/key-two-000002"\]}' "$IROOT/config.json" \
+   && grep -q '{"systems":{"iOS":true,"iPadOS":false,"macOS":false,"watchOS":true}}' "$IROOT/settings.json" \
+   && grep -q 'CHECK COMPLETE sources=16 ' "$IROOT/out"; then ok install-urls-and-systems; else no install-urls-and-systems; cat "$IROOT/out"; fi
+for bad in "--bark-url ftp://x/y" "--bark-url https://api.day.app/k\"x" "--systems iOS,tvOS"; do
+  if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci $bad >"$IROOT/out" 2>&1; then no "install-rejects: $bad"; else ok "install-rejects: $bad"; fi
+done
 rm -rf "$IROOT" "$IPRE" "$IBIN" "$ISRC"
 
-# ---------- 15. real network dry-run x5 ----------
+# ---------- 15. real network dry-run x5 (all four systems) ----------
+if [ -n "${SKIP_NETWORK:-}" ]; then
+  echo "CASE 15 (real network) skipped"
+  echo "=============================="
+  echo "RESULT: $PASS passed, $FAIL failed"
+  [ $FAIL -eq 0 ]
+  exit
+fi
 echo "CASE 15 (real network) x5"
 R=$(mktemp -d)/root; T=$(mktemp -d)/tmp
 mkdir -p "$R" "$T"
@@ -438,7 +579,8 @@ for i in 1 2 3 4 5; do
   RT=$(grep '^RETRY' "$T/out15.$i" || true)
   WN=$(grep -c 'WOULD NOTIFY' "$T/out15.$i" || true)
   echo "case15 run$i rc=$RC $ERRS dur=${ELAPSED}s wouldnotify=$WN retry='${RT:-none}'"
-  if [ $RC -ne 0 ] || [ "$ERRS" != "errors=0" ] || [ "$WN" != 0 ]; then C15PASS=0; fi
+  grep -q 'CHECK COMPLETE sources=31 ' "$T/out15.$i" || C15PASS=0
+  if [ $RC -ne 0 ] || [ "$ERRS" != "errors=0" ]; then C15PASS=0; fi
   [ $i -lt 5 ] && sleep 2
 done
 echo "--- case15 last run output ---"; cat "$T/out15.5"

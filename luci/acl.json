@@ -1,12 +1,14 @@
 {
 	"luci-app-apple-release-watch": {
-		"description": "Apple release watcher: status, history and controls",
+		"description": "Apple release watcher: status, history, settings and controls",
 		"read": {
 			"file": {
 				"/tmp/apple-release-watch/status.json": [ "read" ],
 				"/root/apple-release-watch/history.log": [ "read" ],
-				"/root/apple-release-watch/config.json": [ "list" ],
-				"/root/apple-release-watch/disabled": [ "list" ]
+				"/root/apple-release-watch/config.json": [ "read" ],
+				"/root/apple-release-watch/settings.json": [ "read" ],
+				"/root/apple-release-watch/disabled": [ "list" ],
+				"/root/apple-release-watch/run.sh": [ "list" ]
 			}
 		},
 		"write": {
@@ -14,6 +16,7 @@
 				"/root/apple-release-watch/run.sh": [ "exec" ],
 				"/root/apple-release-watch/run.sh --*": [ "exec" ],
 				"/root/apple-release-watch/config.json": [ "write" ],
+				"/root/apple-release-watch/settings.json": [ "write" ],
 				"/root/apple-release-watch/disabled": [ "write", "remove" ]
 			}
 		}

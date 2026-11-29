@@ -1,9 +1,17 @@
 # Apple 更新监控（OpenWrt / iStoreOS）
 
-在路由器上定时查询 Apple 的发布源，发现 iOS / macOS 有新的**正式版、RC、开发者测试版或公测版**时，
-用 [Bark](https://github.com/Finb/Bark) 推送到手机。带一个 LuCI 页面，可以看状态、历史和手动操作。
+[![CI](https://github.com/huangxiaotian0319/apple-release-watch/actions/workflows/ci.yml/badge.svg)](https://github.com/huangxiaotian0319/apple-release-watch/actions/workflows/ci.yml)
+
+在路由器上定时查询 Apple 的发布源，发现 **iOS、iPadOS、macOS、watchOS** 有新的**正式版、RC、开发者测试版或公测版**时，
+用 [Bark](https://github.com/Finb/Bark) 推送到手机。带一个 LuCI 页面：选择监控哪些系统、编辑 Bark 推送地址、
+看状态和历史、手动检查。
 
 一个 Lua 脚本加 cron，不需要 Docker，也不常驻进程。
+
+> **English summary.** A small Lua script for OpenWrt routers that polls Apple's developer release feed
+> and software update catalog from cron and sends a [Bark](https://github.com/Finb/Bark) push when a new
+> iOS, iPadOS, macOS or watchOS build (release, RC, developer beta, public beta) appears. Includes a LuCI
+> page with per-system switches and Bark link settings. The page and the documentation are in Chinese.
 
 ![LuCI 页面](docs/images/luci-overview.png)
 
@@ -14,23 +22,32 @@
 | 源 | 内容 |
 |---|---|
 | `apple-releases` | Apple 开发者网站的发布 RSS（请求带时间戳，绕过 5 分钟的 CDN 缓存） |
-| `iOS-release`、`iOS-alternate-release`、`macOS-release` | 系统更新（OTA）目录里的正式版通道；“alternate” 是上一代大版本 |
-| `iOS-developer-<大版本>`、`macOS-developer-<大版本>` | 开发者测试版通道 |
-| `iOS-public-<大版本>`、`macOS-public-<大版本>` | 公测版通道 |
+| `<系统>-release`、`<系统>-alternate-release` | 系统更新（OTA）目录里的正式版通道；“alternate” 是上一代大版本（iOS / iPadOS 才有） |
+| `<系统>-developer-<大版本>` | 开发者测试版通道 |
+| `<系统>-public-<大版本>` | 公测版通道 |
 
-监控 iOS 18 及以上、macOS 15 及以上的大版本。通道 ID 表（`audiences.json`）每天从
+| 系统 | 监控的大版本 | 查询时使用的参考机型 |
+|---|---|---|
+| iOS | 18 及以上 | iPhone 15 Pro（iPhone16,1） |
+| iPadOS | 18 及以上 | iPad Pro 11 英寸 M4（iPad16,3），使用和 iOS 相同的通道 |
+| macOS | 15 及以上 | MacBook Air M2（Mac14,2） |
+| watchOS | 11 及以上 | Apple Watch Series 10（Watch7,8） |
+
+四个系统都打开时一共 31 个源，一轮约 4–5 秒。通道 ID 表（`audiences.json`）每天从
 [AppleDB](https://github.com/littlebyteorg/appledb) 更新一次，出现新的大版本会自动加入。
 
-只请求公开的版本目录，不安装任何东西，也不需要 Apple 账号。OTA 查询用固定的参考机型
-（iPhone16,1 和 Mac14,2），所以这是“有新版本了”的提醒，不保证每个机型和地区都能立刻收到。
+只请求公开的版本目录，不安装任何东西，也不需要 Apple 账号。OTA 查询用上表固定的参考机型，
+所以这是“有新版本了”的提醒，不保证每个机型和地区都能立刻收到。
 
 ## 怎么判断是什么版本
 
-- 去重按**构建号**：RSS 和 OTA 发现同一个构建只推送一次，谁先发现谁推。开发者通道和公测通道分别推送。
+- 去重按**系统 + 构建号**：RSS 和 OTA 发现同一个构建只推送一次，谁先发现谁推。开发者通道和公测通道分别推送；
+  iOS 和 iPadOS 即使构建号相同也各推一条。
 - 测试版：OTA 资产带 `IsSeed` 标记、构建号以小写字母结尾，或文档 ID 含 beta。
-- RC：测试通道里出现的非测试构建，并且正式版通道里**没有**它。正式版通道这一轮没查到时不下结论，
-  留到下一轮。
+- RC：测试通道里出现的非测试构建，并且它不是已发布的版本。判断依据是正式版通道和 RSS（iOS 和 iPadOS 互相
+  作证）；测试通道里仍挂着的、同一大版本下更旧的正式版不算 RC。正式版通道这一轮没查到时不下结论，留到下一轮。
 - 首次运行只记录当前版本、不推送；之后才对新出现的构建推送。以后新增的大版本通道第一次出现时会推送。
+- **打开一个系统**时同样先静默建立基线，不会把它现有的版本补推一遍；关掉再打开也是如此。
 
 ## 时间
 
@@ -51,28 +68,55 @@ cron 每分钟调用一次 `run.sh --scheduled`，由脚本决定是否真的检
 
 ```sh
 scp -r . root@192.168.1.1:/tmp/apple-release-watch
-ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-key 你的BarkKey'
+ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://api.day.app/你的Key'
 ```
 
 安装脚本会：把脚本放到 `/root/apple-release-watch`，运行自检，安装 LuCI 页面，加入 cron，
-然后做第一次检查（只建立基线，不推送）。已有的 `config.json`、`state.json`、`history.log` 会保留，
-所以重复运行就是升级。
+然后做第一次检查（只建立基线，不推送）。已有的 `config.json`、`settings.json`、`state.json`、`history.log`
+会保留，所以重复运行就是升级。
 
-选项：`--no-luci` 不装页面，`--no-cron` 不加定时任务。不带 `--bark-key` 时，之后在 LuCI 页面里设置。
+| 选项 | 作用 |
+|---|---|
+| `--bark-url <链接>` | Bark 推送链接，可以重复写多个（多台设备）；`--bark-key <key>` 是官方服务器的简写 |
+| `--systems iOS,macOS` | 只监控列出的系统（默认四个都监控） |
+| `--no-luci` | 不安装 LuCI 页面 |
+| `--no-cron` | 不加定时任务 |
+
+推送地址和监控的系统之后都能在 LuCI 页面里改。
 
 卸载：`sh uninstall.sh`（保留配置和历史）或 `sh uninstall.sh --purge`。
+
+## 配置文件
+
+一般不需要手改，LuCI 页面会写这两个文件；手改后下一轮检查生效。
+
+`config.json`（权限 600）——Bark 推送地址，可以有多个：
+
+```json
+{"bark_urls": ["https://api.day.app/你的Key", "https://bark.example.com/另一个Key"]}
+```
+
+写链接或只写 Key 都可以（只写 Key 表示官方服务器）；自建 Bark 服务器的链接也可以，包括内网的 http 地址。
+旧格式 `{"bark_key": "..."}` 仍然有效。一条通知只要有一个地址接受就算送达；全部失败时下一轮重试。
+
+`settings.json`——监控哪些系统，没有写到的系统视为打开：
+
+```json
+{"systems": {"iOS": true, "iPadOS": true, "macOS": true, "watchOS": false}}
+```
 
 ## LuCI 页面
 
 重新登录 LuCI 后在 **服务 → Apple 更新监控**：
 
-- 状态：是否在运行、最近一次检查、多少个源正常、Bark 是否已配置。
+- 状态：是否在运行、监控哪些系统、最近一次检查、多少个源正常、配置了几个 Bark 地址。
+- **监控的系统**：iOS、iPadOS、macOS、watchOS 四个开关，改动立即保存并马上检查一次。
+- **Bark 推送地址**：显示当前的链接，可以修改、添加、删除，并发送测试推送。
 - 每个源当前提供的版本，失败的源显示错误。
 - 事件记录，可筛选“只看新版本”“只看异常”。
-- 按钮：立即检查、试运行（完整抓取和分类，但不推送也不记录）、发送测试推送、设置 Bark Key、
-  暂停 / 恢复监控。
+- 按钮：立即检查、试运行（完整抓取和分类，但不推送也不记录）、暂停 / 恢复监控。
 
-Bark Key 只写入、不回显。页面每 30 秒刷新。手机端：
+Bark 链接在页面上明文显示，能登录路由器后台的人都能看到。页面每 30 秒刷新。手机端：
 
 ![手机](docs/images/luci-mobile.png)
 
@@ -82,7 +126,8 @@ Bark Key 只写入、不回显。页面每 30 秒刷新。手机端：
 |---|---|
 | `/root/apple-release-watch/watch.lua` | 监控脚本 |
 | `/root/apple-release-watch/run.sh` | cron 入口：时间判断、暂停开关、防重叠锁 |
-| `/root/apple-release-watch/config.json` | Bark Key（权限 600） |
+| `/root/apple-release-watch/config.json` | Bark 推送地址（权限 600） |
+| `/root/apple-release-watch/settings.json` | 监控哪些系统 |
 | `/root/apple-release-watch/state.json` | 已推送过的构建（去重状态） |
 | `/root/apple-release-watch/history.log` | 事件记录，超过 256 KB 轮转为 `history.log.1` |
 | `/root/apple-release-watch/disabled` | 存在时暂停定时检查 |
@@ -99,7 +144,9 @@ Bark Key 只写入、不回显。页面每 30 秒刷新。手机端：
 |---|---|
 | `NOTIFY` | 发现新构建并已推送 |
 | `ALSO` | 另一个源随后也看到了同一构建，附带晚了多少分钟 |
-| `PUSH-FAIL` | 推送失败，下一轮重试（每个构建只记一次） |
+| `PUSH-FAIL` | 所有地址都推送失败，下一轮重试（每个构建只记一次） |
+| `PUSH-PARTIAL` | 已送达，但有的地址没有接受 |
+| `SYSTEM-ON` / `SYSTEM-OFF` | 打开（并建立基线）/ 关闭了某个系统 |
 | `SOURCE-DOWN` / `SOURCE-UP` | 某个源重试后仍失败 / 恢复 |
 | `ALERT` | 某个源连续失败 30 分钟后的告警推送，以及恢复推送 |
 
@@ -121,19 +168,23 @@ logread -e apple-release-watch
 - OTA 的正式版通道只覆盖最新和上一代大版本。更老的大版本（例如 iOS 18）的正式构建如果先出现在测试
   通道，可能先被标成 RC，等 RSS 列出后不会再推送一次正式版。
 - Bark 已接受但回包丢失时，下一轮会重发，可能收到重复通知。
-- 只监控 iOS 和 macOS。
+- 配置了多个 Bark 地址时，某个地址临时失败不会单独补发给它。
+- watchOS 的正式版通道同时提供两条线（例如给老 iPhone 配对用的 watchOS 11 和最新的 watchOS），两条线的
+  更新都会推送。
+- 没有 tvOS、visionOS、HomePod。
 
 ## 开发与测试
 
-脚本是 Lua 5.1，只依赖路由器自带的 `luci.jsonc`。本机测试需要一个 Lua 5.1 解释器（`tests/run.sh` 顶部
-的 `LUA` 路径，默认 `/tmp/arw-lua/src/lua`，用 lua.org 的 5.1.5 源码 `make` 即可）、python3 和 curl：
+脚本是 Lua 5.1，只依赖路由器自带的 `luci.jsonc`。本机测试需要一个 Lua 5.1 解释器、python3 和 curl：
 
 ```sh
-bash tests/run.sh
+LUA=lua5.1 bash tests/run.sh                 # LUA 默认是 /tmp/arw-lua/src/lua
+SKIP_NETWORK=1 LUA=lua5.1 bash tests/run.sh  # 不访问 Apple
 ```
 
-测试用 `tests/fixtures/live/` 里抓取的真实响应回放（升级不补发、正式版 / RC / 测试版分类、推送失败重试、
-告警、时间判断、暂停、安装脚本），最后对 Apple 的真实接口做 5 次只读试运行。测试不会发送任何推送。
+测试用 `tests/fixtures/live/` 里抓取的真实响应回放（升级不补发、正式版 / RC / 测试版分类、系统开关与静默基线、
+多个 Bark 地址、推送失败重试、告警、时间判断、暂停、安装脚本），最后对 Apple 的真实接口做 5 次只读试运行。
+测试不会发送任何推送。
 
 `tests/luci/jsonc.lua` 只是测试用的 `luci.jsonc` 替身。
 

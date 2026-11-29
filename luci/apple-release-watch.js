@@ -4,36 +4,74 @@
 'require ui';
 'require poll';
 
-// LuCI page for the Apple release watcher. It only reads the status and history files the watcher
-// writes, and starts run.sh; the Bark key is written but never read back.
+// LuCI page for the Apple release watcher: status and history written by the watcher, the systems to
+// watch (settings.json), the Bark links (config.json) and buttons that start run.sh.
 const ROOT = '/root/apple-release-watch';
 const STATUS = '/tmp/apple-release-watch/status.json';
 const RUN = ROOT + '/run.sh';
+const SYSTEMS = [ 'iOS', 'iPadOS', 'macOS', 'watchOS' ];
+const SYSTEM_LABEL = { iOS: 'iOS（iPhone）', iPadOS: 'iPadOS（iPad）', macOS: 'macOS（Mac）', watchOS: 'watchOS（Apple Watch）' };
+const NAMES = SYSTEMS.join('|');
 
 function sourceLabel(id) {
 	if (id === 'apple-releases') return 'Apple 开发者发布页（RSS）';
-	if (id === 'iOS-alternate-release') return 'iOS 上一代正式版';
-	let m = /^(iOS|macOS)-release$/.exec(id);
+	let m = new RegExp('^(' + NAMES + ')-alternate-release$').exec(id);
+	if (m) return m[1] + ' 上一代正式版';
+	m = new RegExp('^(' + NAMES + ')-release$').exec(id);
 	if (m) return m[1] + ' 正式版';
-	m = /^(iOS|macOS)-(developer|public)-(\d+)$/.exec(id);
+	m = new RegExp('^(' + NAMES + ')-(developer|public)-(\\d+)$').exec(id);
 	if (m) return m[1] + ' ' + m[3] + (m[2] === 'developer' ? ' 开发者测试版' : ' 公测版');
 	return id;
 }
 
+// feed first, then system by system: release channels, then the beta channels from the newest major down
 function sourceRank(id) {
-	const fixed = [ 'apple-releases', 'iOS-release', 'iOS-alternate-release', 'macOS-release' ].indexOf(id);
-	if (fixed >= 0) return [ 0, fixed, 0 ];
-	const m = /^(iOS|macOS)-(developer|public)-(\d+)$/.exec(id);
-	return m ? [ m[1] === 'iOS' ? 1 : 2, -Number(m[3]), m[2] === 'developer' ? 0 : 1 ] : [ 3, 0, 0 ];
+	if (id === 'apple-releases') return [ 0, 0, 0, 0 ];
+	let m = new RegExp('^(' + NAMES + ')-(alternate-)?release$').exec(id);
+	if (m) return [ 1 + SYSTEMS.indexOf(m[1]), 0, m[2] ? 1 : 0, 0 ];
+	m = new RegExp('^(' + NAMES + ')-(developer|public)-(\\d+)$').exec(id);
+	if (m) return [ 1 + SYSTEMS.indexOf(m[1]), 1, -Number(m[3]), m[2] === 'developer' ? 0 : 1 ];
+	return [ 9, 0, 0, 0 ];
 }
 
-function parseStatus(text) {
+function parseJSON(text) {
 	try { const v = JSON.parse(text || ''); return (v && typeof v === 'object') ? v : null; } catch (e) { return null; }
+}
+
+// A pasted link may carry example text after the key; a bare key means the official server.
+function normalizeLink(value) {
+	const v = String(value || '').trim();
+	let m = /^(https?:\/\/[^\/\s]+)\/([A-Za-z0-9_-]{9,})(?:[\/?#].*)?$/.exec(v);
+	if (m) return m[1] + '/' + m[2];
+	if (/^[A-Za-z0-9_-]{9,64}$/.test(v)) return 'https://api.day.app/' + v;
+	return null;
+}
+
+function barkLinks(text) {
+	const config = parseJSON(text) || {};
+	const out = [];
+	(Array.isArray(config.bark_urls) ? config.bark_urls : []).forEach(function(v) {
+		const link = normalizeLink(v);
+		if (link && out.indexOf(link) < 0) out.push(link);
+	});
+	if (!out.length && config.bark_key) {
+		const link = normalizeLink(config.bark_key);
+		if (link) out.push(link);
+	}
+	return out;
+}
+
+function enabledSystems(text) {
+	const chosen = (parseJSON(text) || {}).systems || {};
+	const out = {};
+	SYSTEMS.forEach(function(name) { out[name] = chosen[name] !== false; });
+	return out;
 }
 
 const EVENTS = {
 	'NOTIFY': [ '新版本', 'new' ], 'ALSO': [ '其他源确认', 'info' ], 'PUSH-FAIL': [ '推送失败', 'bad' ],
-	'SOURCE-DOWN': [ '源失败', 'bad' ], 'SOURCE-UP': [ '源恢复', 'ok' ], 'ALERT': [ '告警', 'bad' ], 'MIGRATED': [ '升级', 'info' ]
+	'PUSH-PARTIAL': [ '部分地址失败', 'warn' ], 'SOURCE-DOWN': [ '源失败', 'bad' ], 'SOURCE-UP': [ '源恢复', 'ok' ],
+	'ALERT': [ '告警', 'bad' ], 'MIGRATED': [ '升级', 'info' ], 'SYSTEM-ON': [ '开启系统', 'info' ], 'SYSTEM-OFF': [ '关闭系统', 'info' ]
 };
 
 function parseHistory(text) {
@@ -52,28 +90,31 @@ function tag(text, tone) {
 
 return view.extend({
 	filter: 'all',
+	links: [],
 
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(fs.read(STATUS), ''),
 			L.resolveDefault(fs.read(ROOT + '/history.log'), ''),
-			L.resolveDefault(fs.stat(ROOT + '/config.json'), null),
+			L.resolveDefault(fs.read(ROOT + '/config.json'), ''),
 			L.resolveDefault(fs.stat(ROOT + '/disabled'), null),
-			L.resolveDefault(fs.stat(RUN), null)
+			L.resolveDefault(fs.stat(RUN), null),
+			L.resolveDefault(fs.read(ROOT + '/settings.json'), '')
 		]);
 	},
 
-	summary: function(status, configured, paused, installed) {
+	summary: function(status, links, paused, installed, systems) {
 		const sources = status ? Object.keys(status.sources || {}) : [];
 		const failed = sources.filter(function(id) { return !status.sources[id].ok; });
+		const watched = SYSTEMS.filter(function(name) { return systems[name]; });
 		const cells = [
-			[ '监控状态', !installed ? tag('未安装', 'bad') : paused ? tag('已暂停', 'warn') : tag('运行中', 'ok'),
-			  '北京时间 00–08 点每分钟检查，其余时间每 5 分钟' ],
+			[ '监控状态', !installed ? tag('未安装', 'bad') : paused ? tag('已暂停', 'warn') : watched.length ? tag('运行中', 'ok') : tag('没有开启任何系统', 'warn'),
+			  watched.length ? '监控 ' + watched.join('、') + '。北京时间 00–08 点每分钟检查，其余时间每 5 分钟' : '在下面打开至少一个系统' ],
 			[ '最近一次检查', status ? status.finished_at || status.checked_at : '还没有记录',
 			  status ? '耗时 ' + (status.duration != null ? status.duration : '?') + ' 秒' + (status.retried ? '，重试 ' + status.retried.length + ' 个源' : '') : '安装后的第一次检查会建立基线，不推送' ],
 			[ '抓取源', status ? (sources.length - failed.length) + ' / ' + sources.length + ' 正常' : '—',
 			  failed.length ? '失败：' + failed.map(sourceLabel).join('、') : status ? '全部可用' : '' ],
-			[ 'Bark 推送', configured ? tag('已配置', 'ok') : tag('未配置', 'bad'), configured ? 'Key 保存在路由器上，这里不显示' : '填写 Bark Key 后才会推送' ]
+			[ 'Bark 推送', links.length ? tag('已配置 ' + links.length + ' 个地址', 'ok') : tag('未配置', 'bad'), links.length ? '在下面查看和修改' : '填写 Bark 推送地址后才会推送' ]
 		];
 		return E('div', { 'id': 'arw-summary', 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px' },
 			cells.map(function(c) {
@@ -85,6 +126,44 @@ return view.extend({
 			}));
 	},
 
+	systemsSection: function(systems) {
+		const self = this;
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, '监控的系统'),
+			E('div', { 'class': 'cbi-section-descr' }, '关掉的系统不再查询，也不推送。打开一个系统时，先把 Apple 当前提供的版本记为基线，之后出现的新版本才会推送。'),
+			E('div', { 'id': 'arw-systems', 'style': 'display:flex;flex-wrap:wrap;gap:8px 24px;padding:4px 1rem 12px' }, SYSTEMS.map(function(name) {
+				const box = E('input', { 'type': 'checkbox', 'data-system': name, 'change': function() { return self.saveSystems(); } });
+				box.checked = !!systems[name];
+				return E('label', { 'style': 'display:flex;align-items:center;gap:6px;cursor:pointer' }, [ box, E('span', {}, SYSTEM_LABEL[name]) ]);
+			}))
+		]);
+	},
+
+	barkRow: function(value) {
+		const input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'style': 'flex:1;min-width:0', 'value': value || '',
+			'placeholder': 'https://api.day.app/你的Key', 'autocomplete': 'off', 'spellcheck': 'false' });
+		const row = E('div', { 'class': 'arw-bark-row', 'style': 'display:flex;gap:8px;margin-bottom:8px' }, [
+			input,
+			E('button', { 'class': 'btn cbi-button cbi-button-remove', 'click': function() { row.parentNode.removeChild(row); } }, '删除')
+		]);
+		return row;
+	},
+
+	barkSection: function(links) {
+		const self = this;
+		const list = E('div', { 'id': 'arw-bark-list', 'style': 'padding:0 1rem' }, (links.length ? links : [ '' ]).map(function(v) { return self.barkRow(v); }));
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, 'Bark 推送地址'),
+			E('div', { 'class': 'cbi-section-descr' }, '新版本通知会推送到下面的每一个地址。填 Bark App 里的推送链接，形如 https://api.day.app/你的Key；自建 Bark 服务器的链接也可以。'),
+			list,
+			E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;padding:0 1rem 12px' }, [
+				E('button', { 'class': 'btn cbi-button', 'id': 'arw-bark-add', 'click': function() { list.appendChild(self.barkRow('')); } }, '添加地址'),
+				E('button', { 'class': 'btn cbi-button cbi-button-positive', 'id': 'arw-bark-save', 'click': function(ev) { return self.saveBark(ev.currentTarget); } }, '保存'),
+				E('button', { 'class': 'btn cbi-button', 'id': 'arw-test', 'click': function(ev) { return self.testPush(ev.currentTarget); } }, '发送测试推送')
+			])
+		]);
+	},
+
 	sourceTable: function(status) {
 		const table = E('table', { 'class': 'table', 'id': 'arw-sources' }, [
 			E('tr', { 'class': 'tr table-titles' }, [
@@ -94,7 +173,7 @@ return view.extend({
 		const ids = status ? Object.keys(status.sources || {}) : [];
 		ids.sort(function(a, b) {
 			const x = sourceRank(a), y = sourceRank(b);
-			return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || a.localeCompare(b);
+			return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || x[3] - y[3] || a.localeCompare(b);
 		});
 		ids.forEach(function(id) {
 			const s = status.sources[id];
@@ -106,7 +185,7 @@ return view.extend({
 			]));
 		});
 		if (!ids.length)
-			table.appendChild(E('tr', { 'class': 'tr placeholder' }, [ E('td', { 'class': 'td' }, E('em', {}, '还没有检查记录。点“立即检查”运行一次。')) ]));
+			table.appendChild(E('tr', { 'class': 'tr placeholder' }, [ E('td', { 'class': 'td' }, E('em', {}, status ? '没有开启任何系统，所以没有抓取源。' : '还没有检查记录。点“立即检查”运行一次。')) ]));
 		return table;
 	},
 
@@ -114,7 +193,7 @@ return view.extend({
 		const self = this;
 		const shown = rows.filter(function(r) {
 			if (self.filter === 'new') return r.type === 'NOTIFY' || r.type === 'ALSO';
-			if (self.filter === 'bad') return r.type === 'PUSH-FAIL' || r.type === 'SOURCE-DOWN' || r.type === 'SOURCE-UP' || r.type === 'ALERT';
+			if (self.filter === 'bad') return r.type === 'PUSH-FAIL' || r.type === 'PUSH-PARTIAL' || r.type === 'SOURCE-DOWN' || r.type === 'SOURCE-UP' || r.type === 'ALERT';
 			return true;
 		}).slice(0, 200);
 		const table = E('table', { 'class': 'table', 'id': 'arw-history' }, [
@@ -133,12 +212,14 @@ return view.extend({
 		return table;
 	},
 
+	// Re-reads everything, but leaves the two forms alone so that typing is not interrupted.
 	refresh: function() {
 		const self = this;
 		return this.load().then(function(data) {
-			const status = parseStatus(data[0]);
+			const status = parseJSON(data[0]);
+			self.links = barkLinks(data[2]);
 			const replace = function(id, node) { const old = document.getElementById(id); if (old) old.parentNode.replaceChild(node, old); };
-			replace('arw-summary', self.summary(status, !!data[2], !!data[3], !!data[4]));
+			replace('arw-summary', self.summary(status, self.links, !!data[3], !!data[4], enabledSystems(data[5])));
 			replace('arw-sources', self.sourceTable(status));
 			replace('arw-history', self.historyTable(parseHistory(data[1])));
 			const pause = document.getElementById('arw-pause');
@@ -146,16 +227,20 @@ return view.extend({
 		});
 	},
 
+	output: function(title, summary, text) {
+		ui.showModal(title, [
+			E('p', {}, summary),
+			E('pre', { 'style': 'max-height:320px;overflow:auto;white-space:pre-wrap' }, text),
+			E('div', { 'class': 'right' }, [ E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, '关闭') ])
+		]);
+	},
+
 	run: function(args, title, button) {
 		const self = this;
 		button.disabled = true;
 		return fs.exec(RUN, args).then(function(res) {
 			const out = ((res.stdout || '') + (res.stderr || '')).trim();
-			ui.showModal(title, [
-				E('p', {}, res.code === 0 ? '完成。' : '完成，但有错误（退出码 ' + res.code + '）。'),
-				E('pre', { 'style': 'max-height:320px;overflow:auto;white-space:pre-wrap' }, out || '没有输出：另一轮检查正在运行，稍后刷新即可。'),
-				E('div', { 'class': 'right' }, [ E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, '关闭') ])
-			]);
+			self.output(title, res.code === 0 ? '完成。' : '完成，但有错误（退出码 ' + res.code + '）。', out || '没有输出：另一轮检查正在运行，稍后刷新即可。');
 		}).catch(function(err) {
 			ui.addNotification(null, E('p', {}, title + '失败：' + (err.message || err)), 'error');
 		}).then(function() {
@@ -164,31 +249,85 @@ return view.extend({
 		});
 	},
 
-	saveKey: function() {
+	// the links currently typed in, normalized; null (and the bad field marked) when one is not a Bark link
+	typedLinks: function() {
+		const out = [];
+		let bad = false;
+		document.querySelectorAll('#arw-bark-list input').forEach(function(input) {
+			input.style.borderColor = '';
+			if (!input.value.trim()) return;
+			const link = normalizeLink(input.value);
+			if (!link) { input.style.borderColor = '#dc2626'; bad = true; return; }
+			if (out.indexOf(link) < 0) out.push(link);
+		});
+		return bad ? null : out;
+	},
+
+	saveBark: function(button, quiet) {
 		const self = this;
-		const input = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'style': 'width:100%', 'placeholder': 'Bark App 里显示的设备 Key', 'autocomplete': 'off' });
-		ui.showModal('设置 Bark Key', [
-			E('p', {}, '新版本通知会推送到这个 Bark 设备。Key 只写入路由器上的 config.json，保存后不会再显示。'),
-			input,
-			E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
-				E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, '取消'), ' ',
-				E('button', { 'class': 'btn cbi-button cbi-button-positive', 'click': function() {
-					const key = input.value.trim();
-					if (!/^[A-Za-z0-9_-]{9,64}$/.test(key)) {
-						input.style.borderColor = '#dc2626';
-						return;
-					}
-					return fs.write(ROOT + '/config.json', JSON.stringify({ bark_key: key }) + '\n', 384).then(function() {
-						ui.hideModal();
-						ui.addNotification(null, E('p', {}, 'Bark Key 已保存。可以点“发送测试推送”确认手机能收到。'), 'info');
-						return self.refresh();
-					}).catch(function(err) {
-						ui.hideModal();
-						ui.addNotification(null, E('p', {}, '保存失败：' + (err.message || err)), 'error');
-					});
-				} }, '保存')
-			])
-		]);
+		const links = this.typedLinks();
+		if (!links) {
+			ui.addNotification(null, E('p', {}, '标红的地址不是 Bark 推送链接。应形如 https://api.day.app/你的Key。'), 'error');
+			return Promise.resolve(false);
+		}
+		button.disabled = true;
+		return fs.write(ROOT + '/config.json', JSON.stringify({ bark_urls: links }) + '\n', 384).then(function() {
+			const list = document.getElementById('arw-bark-list');
+			while (list.firstChild) list.removeChild(list.firstChild);
+			(links.length ? links : [ '' ]).forEach(function(v) { list.appendChild(self.barkRow(v)); });
+			if (!quiet)
+				ui.addNotification(null, E('p', {}, links.length ? '已保存 ' + links.length + ' 个 Bark 地址。' : '已清空 Bark 地址，之后不会推送。'), 'info');
+			return self.refresh().then(function() { return true; });
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', {}, '保存失败：' + (err.message || err)), 'error');
+			return false;
+		}).then(function(ok) { button.disabled = false; return ok; });
+	},
+
+	testPush: function(button) {
+		const self = this;
+		const typed = this.typedLinks();
+		// test what is on screen: unsaved changes are saved first
+		const ready = (typed && JSON.stringify(typed) !== JSON.stringify(this.links))
+			? this.saveBark(document.getElementById('arw-bark-save'), true) : Promise.resolve(typed !== null);
+		return ready.then(function(ok) {
+			if (!ok) {
+				if (typed === null) ui.addNotification(null, E('p', {}, '标红的地址不是 Bark 推送链接，先改正再测试。'), 'error');
+				return;
+			}
+			button.disabled = true;
+			return fs.exec(RUN, [ '--test-push' ]).then(function(res) {
+				const out = ((res.stdout || '') + (res.stderr || '')).trim();
+				const m = /ACCEPTED (\d+)\/(\d+)/.exec(out);
+				let summary;
+				if (m) summary = m[1] === m[2] ? '测试通知已发送到全部 ' + m[2] + ' 个地址，请看手机。' : m[2] + ' 个地址中只有 ' + m[1] + ' 个接受了测试通知。';
+				else if (out.indexOf('no Bark link configured') >= 0) summary = '还没有保存任何 Bark 地址。';
+				else summary = '测试通知没有发出去。';
+				self.output('发送测试推送', summary, out || '没有输出：另一轮检查正在运行，稍后再试。');
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, '发送测试推送失败：' + (err.message || err)), 'error');
+			}).then(function() { button.disabled = false; });
+		});
+	},
+
+	saveSystems: function() {
+		const self = this;
+		const boxes = Array.prototype.slice.call(document.querySelectorAll('#arw-systems input'));
+		const systems = {};
+		boxes.forEach(function(box) { systems[box.getAttribute('data-system')] = box.checked; });
+		boxes.forEach(function(box) { box.disabled = true; });
+		return fs.write(ROOT + '/settings.json', JSON.stringify({ systems: systems }) + '\n', 384).then(function() {
+			// run a check now: a system that was just switched on gets its baseline, the table follows the switches
+			return fs.exec(RUN, []);
+		}).then(function() {
+			const on = SYSTEMS.filter(function(name) { return systems[name]; });
+			ui.addNotification(null, E('p', {}, on.length ? '已保存。现在监控：' + on.join('、') + '。' : '已保存。所有系统都已关闭，不会有任何推送。'), 'info');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', {}, '保存失败：' + (err.message || err)), 'error');
+		}).then(function() {
+			boxes.forEach(function(box) { box.disabled = false; });
+			return self.refresh();
+		});
 	},
 
 	togglePause: function(button) {
@@ -206,23 +345,25 @@ return view.extend({
 
 	render: function(data) {
 		const self = this;
-		const status = parseStatus(data[0]);
+		const status = parseJSON(data[0]);
+		const systems = enabledSystems(data[5]);
+		this.links = barkLinks(data[2]);
 		const filter = E('select', { 'class': 'cbi-input-select', 'id': 'arw-filter', 'change': function(ev) { self.filter = ev.target.value; return self.refresh(); } }, [
 			E('option', { 'value': 'all' }, '全部事件'), E('option', { 'value': 'new' }, '只看新版本'), E('option', { 'value': 'bad' }, '只看异常')
 		]);
 		const node = E('div', {}, [
 			E('h2', {}, 'Apple 更新监控'),
-			E('div', { 'class': 'cbi-map-descr' }, '定时查询 Apple 的发布源，发现 iOS / macOS 新的正式版、RC、开发者测试版或公测版时，通过 Bark 推送到手机。'),
-			this.summary(status, !!data[2], !!data[3], !!data[4]),
+			E('div', { 'class': 'cbi-map-descr' }, '定时查询 Apple 的发布源，发现 iOS / iPadOS / macOS / watchOS 新的正式版、RC、开发者测试版或公测版时，通过 Bark 推送到手机。'),
+			this.summary(status, this.links, !!data[3], !!data[4], systems),
 			E('div', { 'class': 'cbi-section' }, [
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px' }, [
 					E('button', { 'class': 'btn cbi-button cbi-button-action', 'id': 'arw-check', 'click': function(ev) { return self.run([], '立即检查', ev.currentTarget); } }, '立即检查'),
 					E('button', { 'class': 'btn cbi-button', 'id': 'arw-dry', 'title': '完整抓取并分类，但不推送、不记录', 'click': function(ev) { return self.run([ '--dry-run' ], '试运行', ev.currentTarget); } }, '试运行（不推送）'),
-					E('button', { 'class': 'btn cbi-button', 'id': 'arw-test', 'click': function(ev) { return self.run([ '--test-push' ], '发送测试推送', ev.currentTarget); } }, '发送测试推送'),
-					E('button', { 'class': 'btn cbi-button', 'id': 'arw-key', 'click': function() { return self.saveKey(); } }, '设置 Bark Key'),
 					E('button', { 'class': 'btn cbi-button', 'id': 'arw-pause', 'click': function(ev) { return self.togglePause(ev.currentTarget); } }, data[3] ? '恢复监控' : '暂停监控')
 				])
 			]),
+			this.systemsSection(systems),
+			this.barkSection(this.links),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, '抓取源'), this.sourceTable(status) ]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap' }, [ E('h3', { 'style': 'margin:0' }, '事件记录'), filter ]),

@@ -1,0 +1,26 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.1
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
+      - name: Replay tests (no requests to Apple)
+        env:
+          LUA: lua5.1
+          SKIP_NETWORK: '1'
+        run: bash tests/run.sh
+      - name: Shell and JavaScript syntax
+        run: |
+          for f in install.sh uninstall.sh run.sh; do sh -n "$f"; done
+          node -e "new Function(require('fs').readFileSync('luci/apple-release-watch.js','utf8').replace(/^'require [^']+';\$/gm,''))"
+          python3 -c "import json; [json.load(open(f)) for f in ('luci/acl.json','luci/menu.json','audiences.json')]"

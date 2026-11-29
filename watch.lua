@@ -5,14 +5,42 @@ local ROOT = os.getenv('APPLE_WATCH_ROOT') or '/root/apple-release-watch'
 local TMP = os.getenv('APPLE_WATCH_TMP') or '/tmp/apple-release-watch'
 local FIXTURES = os.getenv('APPLE_WATCH_FIXTURES')
 local DRY = arg and arg[1] == '--dry-run'
+-- Systems that can be watched. Each is queried as one reference device that still receives current updates.
+-- iPadOS uses the iOS audiences with an iPad as the device.
+local SYSTEMS = {'iOS','iPadOS','macOS','watchOS'}
+local DEVICE = {
+  iOS     = {aud='iOS',     asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPhone16,1', board='D83AP',   version='18.0', build='22A3354', min=18},
+  iPadOS  = {aud='iOS',     asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPad16,3',   board='J717AP',  version='18.0', build='22A3354', min=18},
+  macOS   = {aud='macOS',   asset='com.apple.MobileAsset.MacSoftwareUpdate', product='Mac14,2',    board='J413AP',  version='15.0', build='24A335',  min=15},
+  watchOS = {aud='watchOS', asset='com.apple.MobileAsset.SoftwareUpdate',    product='Watch7,8',   board='N217sAP', version='11.0', build='22R349',  min=11},
+}
 local function read(p) local f=io.open(p,'rb'); if not f then return nil end; local s=f:read('*a'); f:close(); return s end
 local function write(p,s) local f=assert(io.open(p,'wb')); f:write(s); f:close() end
 local function decode(s) local ok,d=pcall(json.parse,s or ''); if ok and type(d)=='table' then return d end end
 local function load(p) return decode(read(p)) end
 local function save(p,d) write(p..'.new',json.stringify(d)); assert(os.rename(p..'.new',p)) end
+-- settings.json {"systems": {"iOS": true, "watchOS": false, ...}}; a system that is not mentioned is watched.
+local function enabled_systems()
+  local settings=load(ROOT..'/settings.json') or {}
+  local chosen=type(settings.systems)=='table' and settings.systems or {}
+  local enabled,names={}, {}
+  for _,s in ipairs(SYSTEMS) do
+    enabled[s]=chosen[s]~=false
+    if enabled[s] then names[#names+1]=s end
+  end
+  return enabled,names
+end
 local function quote(s) return "'"..tostring(s):gsub("'", "'\\''").."'" end
 local function valid_aud(v) return type(v)=='string' and v:match('^[%x%-]+$')~=nil end
 local function log(s) print(os.date('%Y-%m-%d %H:%M:%S')..' '..s); os.execute('logger -t apple-release-watch '..quote(s)) end
+local function vtuple(v) local t={}; for n in tostring(v or ''):gmatch('%d+') do t[#t+1]=tonumber(n) end; return t end
+local function vle(a,b)  -- a <= b
+  for i=1,math.max(#a,#b) do
+    local x,y=a[i] or 0,b[i] or 0
+    if x~=y then return x<y end
+  end
+  return true
+end
 local histpath = ROOT..'/history.log'
 local function hist(text)
   if DRY then return end
@@ -22,12 +50,13 @@ local function hist(text)
     local f = assert(io.open(histpath, 'ab')); f:write(os.date('%Y-%m-%d %H:%M:%S')..' '..text..'\n'); f:close()
   end)
 end
-local function http(url,body,headers)
-  local command='curl --silent --show-error --location --proto =https --proto-redir =https --connect-timeout 3 --max-time 7 --max-filesize 2097152'
+local function http(url,body,push)
+  -- Only a Bark server the user configured may be plain http (self-hosted in the LAN).
+  local proto=(push and url:match('^http://')) and '=http,https' or '=https'
+  local command='curl --silent --show-error --location --proto '..proto..' --proto-redir '..proto..' --connect-timeout 3 --max-time 7 --max-filesize 2097152'
   if url=='https://gdmf.apple.com/v2/assets' then command=command..' --cacert '..quote(ROOT..'/apple-root.pem') end
-  if url=='https://api.day.app/push' then command=command..' --connect-timeout 8 --max-time 15' end
+  if push then command=command..' --connect-timeout 8 --max-time 15' end
   if body then write(TMP..'/request.json',json.stringify(body)); command=command..' -H '..quote('Content-Type: application/json')..' --data-binary @'..quote(TMP..'/request.json') end
-  for _,h in ipairs(headers or {}) do command=command..' -H '..quote(h) end
   local p=assert(io.popen(command..' -o '..quote(TMP..'/response').." -w '%{http_code}' "..quote(url)..' 2>'..quote(TMP..'/curl-error')))
   local status=p:read('*a'); p:close()
   if status~='200' then
@@ -52,32 +81,35 @@ end
 local function xml(s)
   return (s or ''):gsub('<!%[CDATA%[(.-)%]%]>','%1'):gsub('&lt;','<'):gsub('&gt;','>'):gsub('&quot;','"'):gsub('&apos;',"'"):gsub('&amp;','&')
 end
-local function rss_records(raw)
+local function rss_records(raw,enabled)
   assert(raw:find('<rss') and raw:find('</rss>'),'invalid RSS')
-  local records,stable={}, {iOS={},macOS={}}
+  local records,stable,known,released={}, {iOS={},iPadOS={},macOS={},watchOS={}},0,{}
   for item in raw:gmatch('<item[^>]*>(.-)</item>') do
     local title=xml(item:match('<title[^>]*>(.-)</title>'))
-    local system=title:match('^(iOS)%s') or title:match('^(macOS)%s') or title:match('^(iPadOS)%s')
+    local system=title:match('^(iOS)%s') or title:match('^(iPadOS)%s') or title:match('^(macOS)%s') or title:match('^(watchOS)%s')
     if system then
+      known=known+1
       local beta=title:lower():find('beta')~=nil
       local rc=title:match('%sRC[%s%(]')~=nil
-      if system=='iPadOS' then
-        -- iPadOS ships with iOS: a release item is stable evidence for iOS, never a record.
-        if not beta and not rc then stable.iOS[title:match('%(([^()]+)%)%s*$') or title]=true end
-      else
-        local idstable,channel
-        if beta then idstable,channel='dev','开发者测试版'
-        elseif rc then idstable,channel='dev','开发者 RC'
-        else idstable,channel='stable','正式版' end
-        local build=title:match('%(([^()]+)%)%s*$') or title
-        if idstable=='stable' then stable[system][build]=true end
+      local idstable,channel
+      if beta then idstable,channel='dev','开发者测试版'
+      elseif rc then idstable,channel='dev','开发者 RC'
+      else idstable,channel='stable','正式版' end
+      local build=title:match('%(([^()]+)%)%s*$') or title
+      if idstable=='stable' then
+        stable[system][build]=true
+        -- iOS and iPadOS ship from the same train: a release of one is evidence for the other.
+        if system=='iOS' then stable.iPadOS[build]=true elseif system=='iPadOS' then stable.iOS[build]=true end
+      end
+      if enabled[system] then
         records[#records+1]={id=system..'|'..idstable..'|'..build,system=system,channel=channel,title=title,build=build,
           released=xml(item:match('<pubDate[^>]*>(.-)</pubDate>')),url='https://developer.apple.com/news/releases/'}
       end
+      if idstable=='stable' then released[#released+1]={system=system,version=title:match('^%S+%s+([%d%.]+)')} end
     end
   end
-  assert(#records>0,'RSS has no iOS/macOS records')
-  return records,stable
+  assert(known>0,'RSS has no system release items')
+  return records,stable,released
 end
 local function ota_records(raw,system,kind,stable)
   local data=decode(raw)
@@ -98,7 +130,7 @@ local function ota_records(raw,system,kind,stable)
       local isseed=rvi.IsSeed==true or build:match('%l$')~=nil or doc:lower():find('beta')~=nil
       if kind=='release' then
         if not isseed then
-          records[#records+1]={id=system..'|stable|'..build,system=system,channel='正式版',build=build,
+          records[#records+1]={id=system..'|stable|'..build,system=system,channel='正式版',build=build,version=version,
             title=system..' '..version..' ('..build..')',released=tostring(data.PostingDate or ''),
             url='https://developer.apple.com/news/releases/'}
         end
@@ -115,7 +147,7 @@ local function ota_records(raw,system,kind,stable)
             released=tostring(data.PostingDate or ''),url='https://beta.apple.com/'}
         end
       else
-        local st=stable(build)
+        local st=stable(build,version)
         if st==false then
           if kind=='developer' then
             records[#records+1]={id=system..'|dev|'..build,system=system,channel='开发者 RC',build=build,
@@ -127,7 +159,7 @@ local function ota_records(raw,system,kind,stable)
               url='https://beta.apple.com/'}
           end
         elseif st==nil then deferred=deferred+1 end
-        -- st==true: known stable, no record. st==nil: unknown, deferred to a later run.
+        -- st==true: a released build, no record. st==nil: unknown, deferred to a later run.
       end
     end
   end
@@ -198,23 +230,68 @@ local function migrate(state,sources)
   end
   return added,baseline
 end
-local function push(title,body,url)
-  if FIXTURES then
-    if read(TMP..'/push-fail') then error('fixture push failure') end
-    local f=assert(io.open(TMP..'/pushes.log','ab'))
-    f:write(json.stringify({title=title,body=body,url=url})..'\n'); f:close()
-    return
+-- Bark targets from config.json: "bark_urls" (links such as https://api.day.app/KEY, or bare keys for the
+-- official server) or the older single "bark_key". Anything after the key in a pasted link is ignored.
+local function bark_targets(config)
+  local list,seen={}, {}
+  local function add(v)
+    if type(v)~='string' then return end
+    v=v:gsub('^%s+',''):gsub('%s+$','')
+    local base,key=v:match('^(https?://[^/%s]+)/([%w_%-]+)')
+    if not base and v:match('^[%w_%-]+$') then base,key='https://api.day.app',v end
+    if base and #key>8 and not seen[base..'/'..key] then
+      seen[base..'/'..key]=true
+      list[#list+1]={base=base,key=key}
+    end
   end
-  local config=assert(load(ROOT..'/config.json'),'missing config.json')
-  assert(config.bark_key and #config.bark_key>8,'missing Bark key')
-  local response=decode(http('https://api.day.app/push',{device_key=config.bark_key,title=title,body=body,group='Apple 系统更新',url=url,isArchive='1'}))
-  assert(response and tonumber(response.code)==200,'Bark rejected push')
+  config=config or {}
+  if type(config.bark_urls)=='table' then for _,v in ipairs(config.bark_urls) do add(v) end end
+  if #list==0 then add(config.bark_key) end
+  return list
+end
+-- Sends to every target. Succeeds when at least one accepted it; returns accepted, total and the
+-- failures (by position, never the key).
+local function push(title,body,url)
+  local targets=bark_targets(load(ROOT..'/config.json'))
+  if #targets==0 then error('no Bark link configured',0) end
+  local accepted,failures=0,{}
+  for i,t in ipairs(targets) do
+    local ok,err=pcall(function()
+      if FIXTURES then
+        if read(TMP..'/push-fail') or t.key:find('fail',1,true) then error('fixture push failure') end
+        local f=assert(io.open(TMP..'/pushes.log','ab'))
+        f:write(json.stringify({title=title,body=body,url=url,target=t.base..'/'..t.key})..'\n'); f:close()
+        return
+      end
+      local response=decode(http(t.base..'/push',{device_key=t.key,title=title,body=body,group='Apple 系统更新',url=url,isArchive='1'},true))
+      assert(response and tonumber(response.code)==200,'Bark rejected push')
+    end)
+    if ok then accepted=accepted+1 else failures[#failures+1]='地址 '..i..'：'..tostring(err):gsub('^.-:%d+: ','') end
+  end
+  if accepted==0 then error(table.concat(failures,'；'),0) end
+  return accepted,#targets,failures
 end
 local function selftest()
   assert(b64('eyJvayI6dHJ1ZX0')=='{"ok":true}')
-  local r,stable=rss_records('<rss><item><title>iOS 27.2 beta 4 (24B5110a)</title></item><item><title>iPadOS 27.2 (24A1)</title></item><item><title>macOS 27.1 (26A1)</title></item><item><title>watchOS 27</title></item></rss>')
+  local feed='<rss><item><title>iOS 27.2 beta 4 (24B5110a)</title></item><item><title>iPadOS 27.2 (24A1)</title></item><item><title>macOS 27.1 (26A1)</title></item><item><title>watchOS 27.2 RC (24S1)</title></item><item><title>tvOS 27.2 (24K1)</title></item></rss>'
+  local r,stable=rss_records(feed,{iOS=true,macOS=true})
   assert(#r==2 and r[1].id=='iOS|dev|24B5110a' and r[1].channel=='开发者测试版' and r[2].id=='macOS|stable|26A1' and r[2].channel=='正式版')
-  assert(stable.iOS['24A1']==true and stable.macOS['26A1']==true and stable.iOS['24B5110a']==nil)
+  -- an iPadOS release is stable evidence for iOS too, whether or not iPadOS is watched
+  assert(stable.iOS['24A1']==true and stable.iPadOS['24A1']==true and stable.macOS['26A1']==true and stable.iOS['24B5110a']==nil and stable.watchOS['24S1']==nil)
+  r=rss_records(feed,{iOS=true,iPadOS=true,macOS=true,watchOS=true})
+  assert(#r==4 and r[2].id=='iPadOS|stable|24A1' and r[2].title=='iPadOS 27.2 (24A1)' and r[4].id=='watchOS|dev|24S1' and r[4].channel=='开发者 RC')
+  assert(#rss_records(feed,{})==0)
+  assert(not pcall(rss_records,'<rss><item><title>Xcode 27 (27A1)</title></item></rss>',{iOS=true}))
+  local w=ota_records('{"Assets":[{"Build":"22U95","OSVersion":"11.6.2","SUDocumentationID":"watchOS1162Short"},{"Build":"24S132","OSVersion":"27.2.1","SUDocumentationID":"watchOS2721Long"},{"Build":"24S132","OSVersion":"27.2.1"}]}','watchOS','release',function() return nil end)
+  assert(#w==2 and w[1].id=='watchOS|stable|22U95' and w[2].title=='watchOS 27.2.1 (24S132)')
+  assert(vle(vtuple('11.6.1'),vtuple('11.6.2')) and vle(vtuple('27.2'),vtuple('27.2.0')) and not vle(vtuple('27.10'),vtuple('27.9.9')) and #vtuple('x')==0)
+  local _,_,rel=rss_records(feed,{})
+  assert(#rel==2 and rel[1].system=='iPadOS' and rel[1].version=='27.2' and rel[2].system=='macOS' and rel[2].version=='27.1')
+  local t=bark_targets({bark_key='key-123456789'})
+  assert(#t==1 and t[1].base=='https://api.day.app' and t[1].key=='key-123456789')
+  t=bark_targets({bark_key='ignored-when-urls-exist',bark_urls={' https://api.day.app/AbCdEf123456/ ','https://api.day.app/AbCdEf123456/标题/内容','http://bark.lan:8080/selfhosted-key-1','bare-key-12345','https://api.day.app/short','ftp://x/y-123456789',42}})
+  assert(#t==3 and t[1].base=='https://api.day.app' and t[1].key=='AbCdEf123456' and t[2].base=='http://bark.lan:8080' and t[2].key=='selfhosted-key-1' and t[3].key=='bare-key-12345')
+  assert(#bark_targets({})==0 and #bark_targets(nil)==0)
   local ota=ota_records('{"Assets":[{"Build":"24B156","OSVersion":"9.9.27.2.1","SUDocumentationID":"iOS2721Long"}]}','iOS','release',function() return nil end)
   assert(#ota==1 and ota[1].id=='iOS|stable|24B156' and ota[1].title=='iOS 27.2.1 (24B156)')
   local function kinds(isseed,doc,st,expect_n)
@@ -241,18 +318,27 @@ local function selftest()
   assert(added==2 and ms.version==2 and ms.seen['iOS|stable|24B156']==true and ms.seen['macOS|dev|25G422']==true
     and ms.seen['iOS|public|24B5110a']==true and ms.seen['iOS|正式版|iOS 27.2.1 (24B156)']==true
     and #baseline==2 and ms.baseline_wait['iOS-release']==true and ms.baseline_wait['iOS-public-27']==true)
-  print('SELFTEST PASS: base64, RSS ids/stable set/iPadOS, OTA kinds seed/stable/RC/defer, 9.9 strip, migration keys')
+  print('SELFTEST PASS: base64, RSS ids/stable set/systems, OTA kinds seed/stable/RC/defer, 9.9 strip, Bark links, migration keys')
 end
 if arg[1]=='--self-test' then selftest(); return end
+local enabled,enabled_names=enabled_systems()
+local function manual_push(title,body,url,label)
+  local ok,accepted,total,failures=pcall(push,title,body,url)
+  if not ok then print('BARK '..label..' FAILED: '..tostring(accepted)); os.exit(1) end
+  print(string.format('BARK %s ACCEPTED %d/%d',label,accepted,total))
+  for _,f in ipairs(failures) do print('BARK '..label..' FAILED: '..f) end
+  if #failures>0 then os.exit(1) end
+end
 if arg[1]=='--test-push' then
-  push('Apple 更新监控已启用','iOS / macOS：正式版、开发者测试版、RC、公测版。\n北京时间 00:00–08:59 每分钟、其余时间每 5 分钟检查，首次建立基线不刷历史版本。','https://developer.apple.com/news/releases/')
-  print('BARK TEST ACCEPTED'); return
+  local which=#enabled_names>0 and table.concat(enabled_names,' / ') or '（没有开启任何系统）'
+  manual_push('Apple 更新监控已启用',which..'：正式版、开发者测试版、RC、公测版。\n北京时间 00:00–08:59 每分钟、其余时间每 5 分钟检查，首次建立基线不刷历史版本。','https://developer.apple.com/news/releases/','TEST')
+  return
 end
 if arg[1]=='--sample-push' then
-  local records=rss_records(http('https://developer.apple.com/news/releases/rss/releases.rss'))
+  local records=rss_records(http('https://developer.apple.com/news/releases/rss/releases.rss'),enabled)
   local r=assert(records[1],'no current release found')
-  push('Apple 版本抓取测试 · '..r.channel,r.title..'\n构建号：'..r.build..'\n发布时间：'..r.released..'\n来源：Apple 官方发布源\n这是一条手动测试通知。',r.url)
-  print('SAMPLE PUSH ACCEPTED: '..r.title); return
+  manual_push('Apple 版本抓取测试 · '..r.channel,r.title..'\n构建号：'..r.build..'\n发布时间：'..r.released..'\n来源：Apple 官方发布源\n这是一条手动测试通知。',r.url,'SAMPLE')
+  return
 end
 local t0=os.time()
 local statepath=ROOT..'/state.json'
@@ -269,8 +355,14 @@ if not FIXTURES and os.time()-lastrefresh>86400 then
     local d=decode(http('https://raw.githubusercontent.com/littlebyteorg/appledb/main/tasks/audiences.json'))
     assert(d and d.iOS and d.macOS,'invalid audience registry')
     assert(valid_aud(d.iOS.release) and valid_aud(d.macOS.release),'invalid audience registry')
-    for _,t in ipairs({d.iOS.developer,d.macOS.developer,d.iOS.public,d.macOS.public}) do
-      for _,id in pairs(t or {}) do assert(valid_aud(id),'invalid audience ID') end
+    for _,name in ipairs({'iOS','macOS','watchOS'}) do
+      local a=d[name]
+      if a~=nil then
+        assert(type(a)=='table' and valid_aud(a.release),'invalid audience registry')
+        for _,t in ipairs({a.developer,a.public}) do
+          for _,id in pairs(t or {}) do assert(valid_aud(id),'invalid audience ID') end
+        end
+      end
     end
     if d.iOS.alternate and d.iOS.alternate.release~=nil then assert(valid_aud(d.iOS.alternate.release),'invalid audience ID') end
     return d
@@ -284,38 +376,62 @@ if not FIXTURES and os.time()-lastrefresh>86400 then
     log('Audience registry refresh failed; using saved registry')
   end
 end
-local stableset={iOS={},macOS={}}
-local stableok={iOS=true,macOS=true}
-local function stable_for(system)
-  return function(build)
-    if state.seen[system..'|stable|'..build] or stableset[system][build] then return true end
-    if stableok[system] then return false end
+local stableset={iOS={},iPadOS={},macOS={},watchOS={}}
+local stableok={iOS=true,iPadOS=true,macOS=true,watchOS=true}
+local PAIR={iOS='iPadOS',iPadOS='iOS'}
+-- highest released version seen in this run, per system and major version
+local stablever={iOS={},iPadOS={},macOS={},watchOS={}}
+local function note_released(system,version)
+  local t=vtuple(version)
+  if not t[1] then return end
+  for _,name in ipairs({system,PAIR[system]}) do
+    local cur=stablever[name][t[1]]
+    if not cur or vle(cur,t) then stablever[name][t[1]]=t end
   end
 end
-local sources={{id='apple-releases',kind='rss',url='https://developer.apple.com/news/releases/rss/releases.rss?t='..os.time()}}
+local function stable_for(system)
+  local pair=PAIR[system]
+  return function(build,version)
+    if state.seen[system..'|stable|'..build] or stableset[system][build] then return true end
+    if pair and (state.seen[pair..'|stable|'..build] or stableset[pair][build]) then return true end
+    if stableok[system] then
+      -- A beta channel that still offers an older release of the same major version is not offering an RC.
+      local t=vtuple(version)
+      local top=t[1] and stablever[system][t[1]]
+      if top and vle(t,top) then return true end
+      return false
+    end
+  end
+end
+local sources={}
+if #enabled_names>0 then
+  sources[1]={id='apple-releases',kind='rss',url='https://developer.apple.com/news/releases/rss/releases.rss?t='..os.time()}
+end
 local function add_ota(id,system,kind,audience)
   if not valid_aud(audience) then return end
-  local phone=system=='iOS'
+  local d=DEVICE[system]
   sources[#sources+1]={id=id,system=system,kind=kind,url='https://gdmf.apple.com/v2/assets',gdmf=true,
-    body={ClientVersion=2,AssetType=phone and 'com.apple.MobileAsset.SoftwareUpdate' or 'com.apple.MobileAsset.MacSoftwareUpdate',
-      AssetAudience=audience,ProductType=phone and 'iPhone16,1' or 'Mac14,2',HWModelStr=phone and 'D83AP' or 'J413AP',
-      ProductVersion=phone and '18.0' or '15.0',Build=phone and '22A3354' or '24A335',BuildVersion=phone and '22A3354' or '24A335'}}
+    body={ClientVersion=2,AssetType=d.asset,AssetAudience=audience,ProductType=d.product,HWModelStr=d.board,
+      ProductVersion=d.version,Build=d.build,BuildVersion=d.build}}
 end
-add_ota('iOS-release','iOS','release',audiences.iOS.release)
-if audiences.iOS.alternate and audiences.iOS.alternate.release then add_ota('iOS-alternate-release','iOS','release',audiences.iOS.alternate.release) end
-add_ota('macOS-release','macOS','release',audiences.macOS.release)
-for _,system in ipairs({'iOS','macOS'}) do
-  local majors={}
-  for major in pairs(audiences[system].developer or {}) do majors[major]=true end
-  for major in pairs(audiences[system].public or {}) do majors[major]=true end
-  local list={}
-  for major in pairs(majors) do if tonumber(major)>=(system=='iOS' and 18 or 15) then list[#list+1]=major end end
-  table.sort(list,function(a,b) return tonumber(a)<tonumber(b) end)
-  for _,major in ipairs(list) do
-    local dev=audiences[system].developer and audiences[system].developer[major]
-    local pub=audiences[system].public and audiences[system].public[major]
-    if dev then add_ota(system..'-developer-'..major,system,'developer',dev) end
-    if pub then add_ota(system..'-public-'..major,system,'public',pub) end
+-- Per system: release channels first, so that the beta channels can tell an RC from a released build.
+for _,system in ipairs(SYSTEMS) do
+  local d=DEVICE[system]
+  local aud=audiences[d.aud]
+  if enabled[system] and type(aud)=='table' then
+    add_ota(system..'-release',system,'release',aud.release)
+    if type(aud.alternate)=='table' then add_ota(system..'-alternate-release',system,'release',aud.alternate.release) end
+    local majors,list={}, {}
+    for major in pairs(aud.developer or {}) do majors[major]=true end
+    for major in pairs(aud.public or {}) do majors[major]=true end
+    for major in pairs(majors) do if (tonumber(major) or 0)>=d.min then list[#list+1]=major end end
+    table.sort(list,function(a,b) return tonumber(a)<tonumber(b) end)
+    for _,major in ipairs(list) do
+      local dev=aud.developer and aud.developer[major]
+      local pub=aud.public and aud.public[major]
+      if dev then add_ota(system..'-developer-'..major,system,'developer',dev) end
+      if pub then add_ota(system..'-public-'..major,system,'public',pub) end
+    end
   end
 end
 -- state migration to version 2: build-based dedup keys for the old title-based ones
@@ -323,25 +439,58 @@ local migrated_keys,migrated_baseline=migrate(state,sources)
 if migrated_keys>0 or #migrated_baseline>0 then
   hist('MIGRATED v2 | +'..migrated_keys..' keys | baseline: '..table.concat(migrated_baseline,','))
 end
+state.baseline_wait=state.baseline_wait or {}
 if fresh then
-  state.baseline_wait=state.baseline_wait or {}
   for _,src in ipairs(sources) do state.baseline_wait[src.id]=true end
 end
+-- Installations from before the per-system switches watched iOS and macOS.
+if type(state.systems)~='table' then state.systems=state.initialized and {iOS=true,macOS=true} or {} end
+-- A system that was just switched on starts with a silent baseline: what Apple offers now is recorded,
+-- only later builds are announced. Switching it off forgets that, so switching it on again starts over.
+local switched_on={}
+for _,system in ipairs(SYSTEMS) do
+  if enabled[system] and not state.systems[system] then
+    state.systems[system]=true
+    if not fresh then
+      switched_on[#switched_on+1]=system
+      state.baseline_wait['apple-releases|'..system]=true
+      for _,src in ipairs(sources) do if src.system==system then state.baseline_wait[src.id]=true end end
+    end
+  elseif not enabled[system] and state.systems[system] then
+    state.systems[system]=nil
+    state.baseline_wait['apple-releases|'..system]=nil
+    for id in pairs(state.baseline_wait) do if id:sub(1,#system+1)==system..'-' then state.baseline_wait[id]=nil end end
+    hist('SYSTEM-OFF '..system)
+  end
+end
+if #switched_on>0 then hist('SYSTEM-ON '..table.concat(switched_on,',')..' | baseline') end
 local requests={}
 for _,s in ipairs(sources) do requests[#requests+1]={id=s.id,url=s.url,body=s.body,gdmf=s.gdmf} end
 local results=fetch_all(requests)
-local retry={}
-for _,s in ipairs(sources) do if not results[s.id].ok then retry[#retry+1]={id=s.id,url=s.url,body=s.body,gdmf=s.gdmf} end end
-local retried_ids={}
-if #retry>0 then
-  local parts={}
-  for _,r in ipairs(retry) do retried_ids[#retried_ids+1]=r.id; parts[#parts+1]=r.id..'='..tostring(results[r.id].error) end
+-- Apple's update catalog now and then answers a single connection with a TLS error. Failed sources are
+-- asked again on new connections, twice at most, before they count as failed for this round.
+local retried_ids,retried={}, {}
+for attempt=1,2 do
+  local retry,parts={}, {}
+  for _,s in ipairs(sources) do
+    if not results[s.id].ok then
+      retry[#retry+1]={id=s.id,url=s.url,body=s.body,gdmf=s.gdmf}
+      parts[#parts+1]=s.id..'='..tostring(results[s.id].error)
+      if not retried[s.id] then retried[s.id]=true; retried_ids[#retried_ids+1]=s.id end
+    end
+  end
+  if #retry==0 then break end
   print('RETRY '..table.concat(parts,'; '))
-  local again=fetch_all(retry)
-  for id,res in pairs(again) do results[id]=res end
+  if attempt==2 and not FIXTURES then os.execute('sleep 1') end
+  for id,res in pairs(fetch_all(retry)) do results[id]=res end
 end
 local health=load(TMP..'/health.json') or {}
 health.down=health.down or {}; health.pushfail=health.pushfail or {}
+do
+  local active={}
+  for _,s in ipairs(sources) do active[s.id]=true end
+  for id in pairs(health.down) do if not active[id] then health.down[id]=nil end end
+end
 local function health_down(id,err)
   err=(err or 'unknown'):gsub(ROOT,'[root]')
   local d=health.down[id]
@@ -356,12 +505,12 @@ local function health_up(id)
   hist('SOURCE-UP '..id..' | down '..math.max(0,math.floor((os.time()-d.since)/60))..' min')
   if d.alerted then recovered[#recovered+1]=id end
 end
-local status={checked_at=os.date('%Y-%m-%d %H:%M:%S'),sources={},new=0,errors=0}
+local status={checked_at=os.date('%Y-%m-%d %H:%M:%S'),sources={},new=0,errors=0,systems=enabled}
 if #retried_ids>0 then status.retried=retried_ids end
 local function source_failed(source,err)
   err=(err or 'unknown'):gsub(ROOT,'[root]')
   status.errors=status.errors+1
-  status.sources[source.id]={ok=false,error=err}
+  status.sources[source.id]={ok=false,error=err,system=source.system}
   health_down(source.id,err)
   if source.kind=='release' then stableok[source.system]=false end
   log('Source failed: '..source.id..' (will retry)')
@@ -369,24 +518,33 @@ end
 local function process(source)
   local res=results[source.id]
   if not res or not res.ok then source_failed(source,res and res.error or 'no result'); return end
-  local okp,records,rs=pcall(function()
-    if source.kind=='rss' then return rss_records(res.raw) end
+  local okp,records,rs,extra=pcall(function()
+    if source.kind=='rss' then return rss_records(res.raw,enabled) end
     return ota_records(res.raw,source.system,source.kind,stable_for(source.system))
   end)
   if not okp then source_failed(source,tostring(records)); return end
   health_up(source.id)
   if source.kind=='rss' then
     for sys,set in pairs(rs or {}) do for b in pairs(set) do stableset[sys][b]=true end end
+    for _,rel in ipairs(extra or {}) do note_released(rel.system,rel.version) end
   elseif source.kind=='release' then
-    for _,r in ipairs(records) do stableset[source.system][r.build]=true end
+    for _,r in ipairs(records) do stableset[source.system][r.build]=true; note_released(source.system,r.version) end
   end
-  local baseline=fresh or (state.baseline_wait and state.baseline_wait[source.id])
+  local whole=fresh or state.baseline_wait[source.id]
+  -- the feed covers every system: a system that was just switched on is baselined on its own
+  local quiet={}
+  if source.kind=='rss' then
+    for _,system in ipairs(SYSTEMS) do
+      quiet[system]=state.baseline_wait['apple-releases|'..system]
+      state.baseline_wait['apple-releases|'..system]=nil
+    end
+  end
   -- A silent baseline is complete only once every build of the source could be classified.
   local deferred=source.kind~='rss' and rs or 0
-  if state.baseline_wait and deferred==0 then state.baseline_wait[source.id]=nil end
+  if deferred==0 then state.baseline_wait[source.id]=nil end
   local list,delivered={},0
   for _,r in ipairs(records) do
-    if baseline then
+    if whole or quiet[r.system] then
       state.seen[r.id]=true
       if DRY then print('WOULD BASELINE: '..source.id..' | '..r.title) end
     elseif state.seen[r.id] then
@@ -405,12 +563,13 @@ local function process(source)
       print('WOULD NOTIFY: '..r.channel..' | '..r.title..' | '..source.id)
       state.seen[r.id]=true
     else
-      local sent=pcall(push,'Apple 系统更新 · '..r.channel,body,r.url)
+      local sent,accepted,total=pcall(push,'Apple 系统更新 · '..r.channel,body,r.url)
       if sent then
         state.seen[r.id]=true
         state.first[r.id]={at=os.time(),by=source.id}
         status.new=status.new+1; delivered=delivered+1
         hist('NOTIFY '..source.id..' | '..r.channel..' | '..r.title)
+        if accepted<total then hist('PUSH-PARTIAL '..r.title..' | '..accepted..'/'..total..' 个地址收到') end
         health.pushfail[r.id]=nil
         save(statepath,state)
         log('Notified: '..r.title)
@@ -425,7 +584,7 @@ local function process(source)
     end
   end
   local latest={}; for _,r in ipairs(records) do latest[#latest+1]=r.title end
-  status.sources[source.id]={ok=true,records=#records,notified=delivered,available=latest}
+  status.sources[source.id]={ok=true,records=#records,notified=delivered,available=latest,system=source.system}
   state.sources[source.id]=true
 end
 for _,source in ipairs(sources) do process(source) end
