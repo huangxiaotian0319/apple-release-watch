@@ -540,7 +540,7 @@ if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE
 # a new installation with a key: the first check records what is current and pushes nothing
 rm -f "$IROOT/state.json"
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key test-key-123456 >"$IROOT/out" 2>&1 \
-   && grep -q '{"bark_urls":\["https://api.day.app/test-key-123456"\]}' "$IROOT/config.json" && [ "$(stat -f %Lp "$IROOT/config.json" 2>/dev/null || stat -c %a "$IROOT/config.json")" = 600 ] \
+   && grep -q '{"bark_urls":\["https://api.day.app/test-key-123456"\]}' "$IROOT/config.json" && [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$IROOT/config.json")" = 600 ] \
    && grep -q 'CHECK COMPLETE sources=31 errors=0 new=0 baseline=true' "$IROOT/out" && [ ! -f "$IROOT/tmp/pushes.log" ] && grep -q '"iOS|stable|24B156"' "$IROOT/state.json" && grep -q '"watchOS|stable|24S132"' "$IROOT/state.json"; then ok install-with-key-first-check-silent; else no install-with-key-first-check-silent; cat "$IROOT/out"; fi
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key 'bad key;rm' >"$IROOT/out" 2>&1; then no install-rejects-bad-key; else ok install-rejects-bad-key; fi
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci \
