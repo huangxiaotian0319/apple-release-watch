@@ -71,7 +71,8 @@ function enabledSystems(text) {
 const EVENTS = {
 	'NOTIFY': [ '新版本', 'new' ], 'ALSO': [ '其他源确认', 'info' ], 'PUSH-FAIL': [ '推送失败', 'bad' ],
 	'PUSH-PARTIAL': [ '部分地址失败', 'warn' ], 'SOURCE-DOWN': [ '源失败', 'bad' ], 'SOURCE-UP': [ '源恢复', 'ok' ],
-	'ALERT': [ '告警', 'bad' ], 'MIGRATED': [ '升级', 'info' ], 'SYSTEM-ON': [ '开启系统', 'info' ], 'SYSTEM-OFF': [ '关闭系统', 'info' ]
+	'ALERT': [ '告警', 'bad' ], 'MIGRATED': [ '升级', 'info' ], 'SYSTEM-ON': [ '开启系统', 'info' ], 'SYSTEM-OFF': [ '关闭系统', 'info' ],
+	'STALE': [ '旧条目未推送', 'info' ], 'FLOOD': [ '发布源变动', 'warn' ]
 };
 
 function parseHistory(text) {

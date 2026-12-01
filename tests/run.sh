@@ -26,7 +26,8 @@ newroot(){
 cleanup(){ [ -n "$R" ] && rm -rf "$(dirname "$R")"; [ -n "$T" ] && rm -rf "$(dirname "$T")"; R= T= FIX=; }
 runw(){
   if [ -n "$FIX" ]; then export APPLE_WATCH_FIXTURES="$FIX"; else unset APPLE_WATCH_FIXTURES; fi
-  env APPLE_WATCH_ROOT="$R" APPLE_WATCH_TMP="$T" "$LUA" "$PROJ/watch.lua" "$@" >"$T/out" 2>"$T/err"
+  # The clock the watcher uses to judge the age of feed entries: the captures are from November 2026.
+  env APPLE_WATCH_ROOT="$R" APPLE_WATCH_TMP="$T" APPLE_WATCH_NOW="${NOWT:-1794268800}" "$LUA" "$PROJ/watch.lua" "$@" >"$T/out" 2>"$T/err"
   RC=$?
   return $RC
 }
@@ -485,6 +486,59 @@ echo '{"bark_key":"legacy-key-123456"}' > "$R/config.json"; rm -f "$T/pushes.log
 runw --test-push; RC=$?
 if [ $RC -eq 0 ] && grep -q '^BARK TEST ACCEPTED 1/1$' "$T/out" && grep -q 'https://api.day.app/legacy-key-123456' "$T/pushes.log" && grep -q 'iOS / macOS：' "$T/pushes.log"; then ok bark-legacy-key; else no bark-legacy-key "rc=$RC"; cat "$T/out"; fi
 cleanup
+
+# ---------- 20. Apple republishes its feed with months of history ----------
+# 2026-12-01 06:50 Beijing time: the feed moved to a new address and listed 272 entries instead of 51.
+# The feed is the real one from that morning, the state is what the router had one minute earlier.
+REBUILT=$HERE/fixtures/feed-rebuilt/apple-releases
+newroot; allsystems
+cp "$HERE/fixtures/state-before-feed-rebuild.json" "$R/state.json"
+mkfix "$T/fx-rebuilt" "apple-releases=$REBUILT"; FIX="$T/fx-rebuilt"
+NOWT=1796079000; runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && grep -q 'CHECK COMPLETE sources=31 errors=0 new=0 ' "$T/out" \
+   && grep -q 'STALE apple-releases | 112 ' "$R/history.log" && [ "$(grep -c ' NOTIFY ' "$R/history.log")" = 0 ] \
+   && [ "$(grep -c ' ALSO apple-releases ' "$R/history.log")" = 4 ] \
+   && state_has 'iPadOS|dev|24C5049d' 'watchOS|dev|24S5284h' 'iOS|stable|23F77' 'macOS|stable|26A428' 'iOS|dev|24A437' >/dev/null; then
+  ok feed-rebuilt-old-entries-are-not-news
+else no feed-rebuilt-old-entries-are-not-news "rc=$RC pushes=$(pcount)"; tail -3 "$T/out"; tail -3 "$R/history.log"; fi
+runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && [ "$(grep -c ' STALE ' "$R/history.log")" = 1 ]; then ok feed-rebuilt-second-run-quiet; else no feed-rebuilt-second-run-quiet "rc=$RC pushes=$(pcount)"; fi
+cleanup
+
+# A feed that suddenly lists dozens of entries that are all recent is announced once, not entry by entry.
+# (Same capture, with the clock set before any of it was published.)
+newroot; allsystems
+cp "$HERE/fixtures/state-before-feed-rebuild.json" "$R/state.json"
+mkfix "$T/fx-rebuilt" "apple-releases=$REBUILT"; FIX="$T/fx-rebuilt"
+NOWT=1777593600
+touch "$T/push-fail"; runw; RC=$?
+if [ $RC -ne 0 ] && [ "$(pcount)" = 0 ] && ! state_has 'iOS|stable|23F77' >/dev/null 2>&1; then ok feed-flood-summary-pending; else no feed-flood-summary-pending "rc=$RC pushes=$(pcount)"; fi
+rm -f "$T/push-fail"; runw; RC=$?
+if [ $RC -eq 0 ] && [ "$(pcount)" = 1 ] && grep -q 'FLOOD apple-releases | 112 ' "$R/history.log" && [ "$(grep -c ' NOTIFY ' "$R/history.log")" = 0 ] \
+   && state_has 'iOS|stable|23F77' 'iPadOS|dev|24C5049d' >/dev/null && python3 - "$T/pushes.log" <<'PY'
+import json,sys
+p=[json.loads(l) for l in open(sys.argv[1])][0]
+assert '发布源' in p['title'] and '112' in p['body'] and 'iPadOS 27.3 beta 2 (24C5049d)' in p['body'], p
+assert p['body'].count('\n') <= 8, p['body']
+print('ok')
+PY
+then ok feed-flood-one-summary; else no feed-flood-one-summary "rc=$RC pushes=$(pcount)"; cat "$T/pushes.log" 2>/dev/null | cut -c1-300; fi
+runw
+if [ "$(pcount)" = 1 ]; then ok feed-flood-not-repeated; else no feed-flood-not-repeated "pushes=$(pcount)"; fi
+cleanup
+
+# An entry of the last days is still announced; the same entry weeks later is recorded without a push.
+newroot
+cp /tmp/arw-state-quiet.json "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
+NOWT=1794787200; runw     # six days after it was published
+A=$(pcount)
+cp /tmp/arw-state-quiet.json "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
+NOWT=1795478400; runw     # two weeks after
+if [ "$A" = 1 ] && [ "$(pcount)" = 1 ] && grep -q 'STALE apple-releases | 1 ' "$R/history.log" && state_has 'iOS|stable|24B156' >/dev/null; then ok feed-entry-age; else no feed-entry-age "recent=$A after=$(pcount)"; tail -2 "$R/history.log"; fi
+# every run leaves one line in the run log, kept in memory
+if [ "$(grep -c ' sources=16 failed=0 new=' "$T/runs.log" 2>/dev/null)" = 2 ]; then ok run-log; else no run-log; cat "$T/runs.log" 2>/dev/null | tail -3; fi
+cleanup
+unset NOWT
 
 # ---------- 14. run.sh schedule gate ----------
 SHIM=$(mktemp -d); MARK=$SHIM/marker; STMP=$SHIM/tmpdir; mkdir -p "$STMP"

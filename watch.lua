@@ -5,6 +5,12 @@ local ROOT = os.getenv('APPLE_WATCH_ROOT') or '/root/apple-release-watch'
 local TMP = os.getenv('APPLE_WATCH_TMP') or '/tmp/apple-release-watch'
 local FIXTURES = os.getenv('APPLE_WATCH_FIXTURES')
 local DRY = arg and arg[1] == '--dry-run'
+-- The release feed is a list with history, not one current build. An entry is news only for a while:
+-- when Apple republishes the feed (2026-12-01: new address, 272 entries instead of 51), older entries are
+-- recorded without a push, and more new entries than MAX_BURST in one run are announced as one summary.
+local NOW = tonumber(os.getenv('APPLE_WATCH_NOW')) or os.time()   -- the tests replay captures from a known day
+local MAX_AGE = 7*86400
+local MAX_BURST = 20
 -- Systems that can be watched. Each is queried as one reference device that still receives current updates.
 -- iPadOS uses the iOS audiences with an iPad as the device.
 local SYSTEMS = {'iOS','iPadOS','macOS','watchOS'}
@@ -81,6 +87,24 @@ end
 local function xml(s)
   return (s or ''):gsub('<!%[CDATA%[(.-)%]%]>','%1'):gsub('&lt;','<'):gsub('&gt;','>'):gsub('&quot;','"'):gsub('&apos;',"'"):gsub('&amp;','&')
 end
+local MONTHS={Jan=1,Feb=2,Mar=3,Apr=4,May=5,Jun=6,Jul=7,Aug=8,Sep=9,Oct=10,Nov=11,Dec=12}
+local ZONES={UT=0,UTC=0,GMT=0,Z=0,EST=-5,EDT=-4,CST=-6,CDT=-5,MST=-7,MDT=-6,PST=-8,PDT=-7}
+-- "Mon, 30 Nov 2026 10:00:00 PST" -> seconds since 1970; nil when the date cannot be read
+local function pubtime(text)
+  local d,mon,y,h,mi,sec,zone=tostring(text or ''):match('(%d+)%s+(%a+)%s+(%d%d%d%d)%s+(%d+):(%d+):?(%d*)%s*(%S*)')
+  local m=MONTHS[mon or '']
+  if not m then return nil end
+  local offset=ZONES[zone]
+  if not offset then
+    local sign,zh,zm=zone:match('^([+-])(%d%d):?(%d%d)$')
+    if not sign then return nil end
+    offset=(tonumber(zh)+tonumber(zm)/60)*(sign=='-' and -1 or 1)
+  end
+  local a=math.floor((14-m)/12)
+  local yy,mm=tonumber(y)+4800-a,m+12*a-3
+  local day=tonumber(d)+math.floor((153*mm+2)/5)+365*yy+math.floor(yy/4)-math.floor(yy/100)+math.floor(yy/400)-32045-2440588
+  return day*86400+tonumber(h)*3600+tonumber(mi)*60+(tonumber(sec) or 0)-offset*3600
+end
 local function rss_records(raw,enabled)
   assert(raw:find('<rss') and raw:find('</rss>'),'invalid RSS')
   local records,stable,known,released={}, {iOS={},iPadOS={},macOS={},watchOS={}},0,{}
@@ -102,8 +126,9 @@ local function rss_records(raw,enabled)
         if system=='iOS' then stable.iPadOS[build]=true elseif system=='iPadOS' then stable.iOS[build]=true end
       end
       if enabled[system] then
+        local released=xml(item:match('<pubDate[^>]*>(.-)</pubDate>'))
         records[#records+1]={id=system..'|'..idstable..'|'..build,system=system,channel=channel,title=title,build=build,
-          released=xml(item:match('<pubDate[^>]*>(.-)</pubDate>')),url='https://developer.apple.com/news/releases/'}
+          released=released,published=pubtime(released),url='https://developer.apple.com/news/releases/'}
       end
       if idstable=='stable' then released[#released+1]={system=system,version=title:match('^%S+%s+([%d%.]+)')} end
     end
@@ -281,6 +306,12 @@ local function selftest()
   r=rss_records(feed,{iOS=true,iPadOS=true,macOS=true,watchOS=true})
   assert(#r==4 and r[2].id=='iPadOS|stable|24A1' and r[2].title=='iPadOS 27.2 (24A1)' and r[4].id=='watchOS|dev|24S1' and r[4].channel=='开发者 RC')
   assert(#rss_records(feed,{})==0)
+  assert(pubtime('Mon, 30 Nov 2026 10:00:00 PST')==1796061600 and pubtime('Mon, 11 May 2026 10:00:00 PDT')==1778518800
+    and pubtime('Thu, 01 Jan 1970 00:00:00 GMT')==0 and pubtime('Tue, 29 Feb 2028 23:59:59 +0000')==1835481599
+    and pubtime('Mon, 30 Nov 2026 19:00:00 +0100')==1796061600 and pubtime('30 Nov 2026 10:00 -0800')==1796061600)
+  assert(pubtime('')==nil and pubtime(nil)==nil and pubtime('yesterday')==nil and pubtime('Mon, 30 Foo 2026 10:00:00 PST')==nil and pubtime('Mon, 30 Nov 2026 10:00:00 XYZ')==nil)
+  local dated=rss_records('<rss><item><title>iOS 27.3 beta 3 (24C5058a)</title><pubDate>Mon, 30 Nov 2026 10:00:00 PST</pubDate></item><item><title>iOS 1 (1A1)</title></item></rss>',{iOS=true})
+  assert(dated[1].published==1796061600 and dated[2].published==nil)
   assert(not pcall(rss_records,'<rss><item><title>Xcode 27 (27A1)</title></item></rss>',{iOS=true}))
   local w=ota_records('{"Assets":[{"Build":"22U95","OSVersion":"11.6.2","SUDocumentationID":"watchOS1162Short"},{"Build":"24S132","OSVersion":"27.2.1","SUDocumentationID":"watchOS2721Long"},{"Build":"24S132","OSVersion":"27.2.1"}]}','watchOS','release',function() return nil end)
   assert(#w==2 and w[1].id=='watchOS|stable|22U95' and w[2].title=='watchOS 27.2.1 (24S132)')
@@ -557,6 +588,34 @@ local function process(source)
       list[#list+1]=r
     end
   end
+  local stale=0
+  if source.kind=='rss' then
+    local recent={}
+    for _,r in ipairs(list) do
+      if r.published and NOW-r.published>MAX_AGE then
+        stale=stale+1
+        state.seen[r.id]=true
+        if DRY then print('WOULD RECORD (published '..r.released..'): '..r.title) end
+      else recent[#recent+1]=r end
+    end
+    if stale>0 then hist('STALE '..source.id..' | '..stale..' entries published more than '..(MAX_AGE/86400)..' days ago recorded without a push') end
+    list=recent
+    if #list>MAX_BURST then
+      local body='Apple 的发布源一次列出了 '..#list..' 个没有记录过的版本，通常是 Apple 重建了发布源。为避免刷屏没有逐条推送，已全部记录。最新的几条：'
+      for i=1,math.min(5,#list) do body=body..'\n'..list[i].title end
+      if DRY then print('WOULD SUMMARIZE: '..#list..' feed entries in one push')
+      elseif pcall(push,'Apple 更新监控 · 发布源变动',body,'https://developer.apple.com/news/releases/') then
+        hist('FLOOD '..source.id..' | '..#list..' new entries in one run announced as one summary')
+      else
+        -- nothing is recorded: the summary is tried again on the next run
+        status.errors=status.errors+1
+        log('Push failed: feed summary (will retry)')
+        list={}
+      end
+      for _,r in ipairs(list) do state.seen[r.id]=true end
+      list={}
+    end
+  end
   for _,r in ipairs(list) do
     local body=r.title..'\n渠道：'..r.channel..'\n构建号：'..r.build..'\n发现时间：'..os.date('%Y-%m-%d %H:%M:%S')..' 北京时间\n来源：'..source.id
     if DRY then
@@ -585,6 +644,7 @@ local function process(source)
   end
   local latest={}; for _,r in ipairs(records) do latest[#latest+1]=r.title end
   status.sources[source.id]={ok=true,records=#records,notified=delivered,available=latest,system=source.system}
+  if stale>0 then status.sources[source.id].stale=stale end
   state.sources[source.id]=true
 end
 for _,source in ipairs(sources) do process(source) end
@@ -620,5 +680,17 @@ if not DRY then save(TMP..'/health.json',health) end
 status.duration=os.time()-t0
 status.finished_at=os.date('%Y-%m-%d %H:%M:%S')
 save(TMP..'/status.json',status)
+-- One line per run, in memory: shows afterwards whether the watcher was checking at a given time and what failed.
+if not DRY then
+  pcall(function()
+    local failed={}
+    for id,st in pairs(status.sources) do if not st.ok then failed[#failed+1]=id end end
+    table.sort(failed)
+    local old=read(TMP..'/runs.log') or ''
+    if #old>131072 then old=old:sub(-65536):gsub('^[^\n]*\n','') end
+    write(TMP..'/runs.log',old..string.format('%s sources=%d failed=%d new=%d %ds%s\n',status.finished_at,#sources,#failed,status.new,status.duration,
+      #failed>0 and (' '..table.concat(failed,',')) or ''))
+  end)
+end
 print(string.format('CHECK COMPLETE sources=%d errors=%d new=%d baseline=%s duration=%ds',#sources,status.errors,status.new,tostring(fresh),status.duration))
 if status.errors>0 then os.exit(1) end

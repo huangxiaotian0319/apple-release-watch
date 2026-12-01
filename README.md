@@ -133,6 +133,7 @@ Bark 链接在页面上明文显示，能登录路由器后台的人都能看到
 | `/root/apple-release-watch/disabled` | 存在时暂停定时检查 |
 | `/root/apple-release-watch/apple-root.pem` | Apple Root CA，只用于校验 `gdmf.apple.com` |
 | `/tmp/apple-release-watch/status.json` | 最近一次检查的结果 |
+| `/tmp/apple-release-watch/runs.log` | 每次检查一行（时间、源数量、失败的源、新版本数、耗时），在内存里，重启后清空 |
 
 `apple-root.pem` 来自 `https://www.apple.com/appleca/AppleIncRootCertificate.cer`，SHA-256 指纹
 `B0:B1:73:0E:CB:C7:FF:45:05:14:2C:49:F1:29:5E:6E:DA:6B:CA:ED:7E:2C:68:C5:BE:91:B5:A1:10:01:F0:24`。
@@ -149,6 +150,8 @@ Bark 链接在页面上明文显示，能登录路由器后台的人都能看到
 | `SYSTEM-ON` / `SYSTEM-OFF` | 打开（并建立基线）/ 关闭了某个系统 |
 | `SOURCE-DOWN` / `SOURCE-UP` | 某个源重试后仍失败 / 恢复 |
 | `ALERT` | 某个源连续失败 30 分钟后的告警推送，以及恢复推送 |
+| `STALE` | 发布源里新出现、但发布时间已超过 7 天的条目：只记录，不推送 |
+| `FLOOD` | 发布源一次新增超过 20 个条目：合并成一条推送，全部记录 |
 
 ## 命令行
 
@@ -168,6 +171,11 @@ logread -e apple-release-watch
 - OTA 的正式版通道只覆盖最新和上一代大版本。更老的大版本（例如 iOS 18）的正式构建如果先出现在测试
   通道，可能先被标成 RC，等 RSS 列出后不会再推送一次正式版。
 - Bark 已接受但回包丢失时，下一轮会重发，可能收到重复通知。
+- Apple 的发布源（RSS）是一份带历史的列表。Apple 重建它时（2026-12-01：地址变更，条目从 51 个变成 272 个，
+  最早到当年 5 月），里面会出现大量没有记录过的旧版本。发布时间超过 7 天的条目只记录、不推送；一次新增超过
+  20 个条目时合并成一条推送。停机或暂停超过 7 天后，期间发布的版本因此不会补推。
+- 发布源里的发布时间是 Apple 标注的时间，不等于 OTA 服务器实际放出更新的时间；监控记录的是自己第一次看到的时间。
+  要核对某个时间段监控有没有在查，看 `runs.log`。
 - 配置了多个 Bark 地址时，某个地址临时失败不会单独补发给它。
 - watchOS 的正式版通道同时提供两条线（例如给老 iPhone 配对用的 watchOS 11 和最新的 watchOS），两条线的
   更新都会推送。
