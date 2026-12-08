@@ -1,0 +1,10 @@
+#!/bin/sh
+ROOT=/root/apple-release-watch
+# config.json, settings.json, state.json and history.log are not owned by the package:
+# removing or upgrading keeps them in /root/apple-release-watch.
+if crontab -l 2>/dev/null | grep -qF "$ROOT/run.sh"; then
+  crontab -l | grep -vF "$ROOT/run.sh" | crontab - || :
+  /etc/init.d/cron restart >/dev/null 2>&1 || :
+fi
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache /tmp/apple-release-watch
+exit 0

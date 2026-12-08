@@ -1,4 +1,5 @@
 # local notes and screenshots from one router
-site/
-config.json
 .DS_Store
+config.json
+dist/
+site/

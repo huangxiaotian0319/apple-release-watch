@@ -1,0 +1,16 @@
+#!/bin/sh
+ROOT=/root/apple-release-watch
+line="* * * * * $ROOT/run.sh --scheduled >/tmp/apple-release-watch-last.log 2>&1"
+if ! crontab -l 2>/dev/null | grep -qF "$ROOT/run.sh --scheduled"; then
+  (crontab -l 2>/dev/null; echo "$line") | crontab -
+fi
+/etc/init.d/cron enable >/dev/null 2>&1 || :
+/etc/init.d/cron restart >/dev/null 2>&1 || :
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || :
+# first install only: silent baseline, no pushes; errors here must not fail the installation
+if [ ! -f "$ROOT/state.json" ]; then
+  "$ROOT/run.sh" >/dev/null 2>&1 || :
+fi
+echo "apple-release-watch installed. Configure Bark keys in LuCI: Services -> Apple release watch."
+exit 0

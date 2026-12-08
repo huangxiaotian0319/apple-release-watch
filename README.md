@@ -68,7 +68,29 @@ cron 每分钟调用一次 `run.sh --scheduled`，由脚本决定是否真的检
 
 ## 安装
 
-把仓库拷到路由器上运行安装脚本：
+### 方式一：安装包（推荐）
+
+从 [Releases](https://github.com/huangxiaotian0319/apple-release-watch/releases) 下载安装包，拷到路由器上安装。
+**选哪个格式，看路由器用哪个包管理器**（在路由器上运行 `which opkg apk` 或 `apk version` / `opkg --version` 看一眼）：
+
+| 路由器系统 | 包管理器 | 下载 |
+|---|---|---|
+| OpenWrt 23.05 / 24.10 及更早的稳定版 | opkg | `.ipk` |
+| OpenWrt 最新开发快照、iStoreOS 25.x | apk | `.apk` |
+
+```sh
+# opkg 体系：
+opkg install apple-release-watch_2.4_all.ipk
+# apk 体系（自己下载的包需要 --allow-untrusted）：
+apk add --allow-untrusted apple-release-watch-2.4-r0.apk
+```
+
+装好后重新登录 LuCI，在 **服务 → Apple 更新监控** 里填 Bark 密钥。安装包会自己加好 cron，
+卸载或升级时 `config.json`、`settings.json`、`state.json`、`history.log` 都保留在 `/root/apple-release-watch`。
+
+### 方式二：传统安装脚本
+
+任何系统都适用，效果和安装包一致：
 
 ```sh
 scp -r . root@192.168.1.1:/tmp/apple-release-watch
