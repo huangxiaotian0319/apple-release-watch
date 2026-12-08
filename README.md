@@ -2,16 +2,17 @@
 
 [![CI](https://github.com/huangxiaotian0319/apple-release-watch/actions/workflows/ci.yml/badge.svg)](https://github.com/huangxiaotian0319/apple-release-watch/actions/workflows/ci.yml)
 
-在路由器上定时查询 Apple 的发布源，发现 **iOS、iPadOS、macOS、watchOS** 有新的**正式版、RC、开发者测试版或公测版**时，
-用 [Bark](https://github.com/Finb/Bark) 推送到手机。带一个 LuCI 页面：选择监控哪些系统、编辑 Bark 推送地址、
+在路由器上定时查询 Apple 的发布源，发现 **iOS、iPadOS、macOS、watchOS、tvOS、visionOS、audioOS** 有新的**正式版、RC、开发者测试版或公测版**时，
+用 [Bark](https://github.com/Finb/Bark) 推送到手机，每个 Bark 密钥可以单独选择接收哪些系统。带一个 LuCI 页面：选择监控哪些系统、管理 Bark 密钥、
 看状态和历史、手动检查。
 
 一个 Lua 脚本加 cron，不需要 Docker，也不常驻进程。
 
 > **English summary.** A small Lua script for OpenWrt routers that polls Apple's developer release feed
 > and software update catalog from cron and sends a [Bark](https://github.com/Finb/Bark) push when a new
-> iOS, iPadOS, macOS or watchOS build (release, RC, developer beta, public beta) appears. Includes a LuCI
-> page with per-system switches and Bark link settings. The page and the documentation are in Chinese.
+> iOS, iPadOS, macOS, watchOS, tvOS, visionOS or audioOS build (release, RC, developer beta, public beta)
+> appears. Includes a LuCI page with per-system switches and per-key Bark subscriptions.
+> The page and the documentation are in Chinese.
 
 ![LuCI 页面](docs/images/luci-overview.png)
 
@@ -32,8 +33,11 @@
 | iPadOS | 18 及以上 | iPad Pro 11 英寸 M4（iPad16,3），使用和 iOS 相同的通道 |
 | macOS | 15 及以上 | MacBook Air M2（Mac14,2） |
 | watchOS | 11 及以上 | Apple Watch Series 10（Watch7,8） |
+| tvOS | 26 及以上 | Apple TV 4K 第三代（AppleTV14,1） |
+| visionOS | 26 及以上 | Apple Vision Pro（RealityDevice14,1） |
+| audioOS | 26 及以上 | HomePod mini（AudioAccessory5,1） |
 
-四个系统都打开时一共 31 个源，一轮约 4–5 秒。通道 ID 表（`audiences.json`）每天从
+七个系统都打开时一共 40 个源，一轮约 5–8 秒。tvOS 和 audioOS 同属一个发布序列（构建号相同），互相作证。通道 ID 表（`audiences.json`）每天从
 [AppleDB](https://github.com/littlebyteorg/appledb) 更新一次，出现新的大版本会自动加入。
 
 只请求公开的版本目录，不安装任何东西，也不需要 Apple 账号。OTA 查询用上表固定的参考机型，
@@ -78,7 +82,7 @@ ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://
 | 选项 | 作用 |
 |---|---|
 | `--bark-url <链接>` | Bark 推送链接，可以重复写多个（多台设备）；`--bark-key <key>` 是官方服务器的简写 |
-| `--systems iOS,macOS` | 只监控列出的系统（默认四个都监控） |
+| `--systems iOS,macOS` | 只监控列出的系统（默认七个都监控） |
 | `--no-luci` | 不安装 LuCI 页面 |
 | `--no-cron` | 不加定时任务 |
 
@@ -90,14 +94,19 @@ ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://
 
 一般不需要手改，LuCI 页面会写这两个文件；手改后下一轮检查生效。
 
-`config.json`（权限 600）——Bark 推送地址，可以有多个：
+`config.json`（权限 600）——Bark 密钥列表，每个密钥有链接、备注名和它接收的系统：
 
 ```json
-{"bark_urls": ["https://api.day.app/你的Key", "https://bark.example.com/另一个Key"]}
+{"bark_keys": [
+  {"url": "https://api.day.app/你的Key", "name": "主力 iPhone", "systems": {}},
+  {"url": "https://bark.example.com/另一个Key", "name": "备用机", "systems": {"visionOS": false, "audioOS": false}}
+]}
 ```
 
+`systems` 里写 `false` 的系统不会推给这个密钥；没写到的系统都会推送（`systems` 为空就是全部接收）。
 写链接或只写 Key 都可以（只写 Key 表示官方服务器）；自建 Bark 服务器的链接也可以，包括内网的 http 地址。
-旧格式 `{"bark_key": "..."}` 仍然有效。一条通知只要有一个地址接受就算送达；全部失败时下一轮重试。
+旧格式 `{"bark_urls": [...]}` 和 `{"bark_key": "..."}` 仍然有效，其中的地址接收全部系统的推送。
+一条通知只要有一个地址接受就算送达；全部失败时下一轮重试。某个系统没有任何密钥接收时，通知安静地不发送。
 
 `settings.json`——监控哪些系统，没有写到的系统视为打开：
 
@@ -110,8 +119,8 @@ ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://
 重新登录 LuCI 后在 **服务 → Apple 更新监控**：
 
 - 状态：是否在运行、监控哪些系统、最近一次检查、多少个源正常、配置了几个 Bark 地址。
-- **监控的系统**：iOS、iPadOS、macOS、watchOS 四个开关，改动立即保存并马上检查一次。
-- **Bark 推送地址**：显示当前的链接，可以修改、添加、删除，并发送测试推送。
+- **监控的系统**：七个系统的开关，决定查询哪些系统，改动立即保存并马上检查一次。
+- **Bark 推送密钥**：每行一个密钥，可以填备注名、单独勾选它接收哪些系统的推送，可以添加、删除，并发送测试推送。
 - 每个源当前提供的版本，失败的源显示错误。
 - 事件记录，可筛选“只看新版本”“只看异常”。
 - 按钮：立即检查、试运行（完整抓取和分类，但不推送也不记录）、暂停 / 恢复监控。
@@ -179,7 +188,7 @@ logread -e apple-release-watch
 - 配置了多个 Bark 地址时，某个地址临时失败不会单独补发给它。
 - watchOS 的正式版通道同时提供两条线（例如给老 iPhone 配对用的 watchOS 11 和最新的 watchOS），两条线的
   更新都会推送。
-- 没有 tvOS、visionOS、HomePod。
+- 没有 Apple Silicon 之前机型的区分；tvOS/audioOS 没有 RSS 之外的公开测试通道区分（audioOS 没有开发者通道）。
 
 ## 开发与测试
 

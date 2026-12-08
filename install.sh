@@ -1,10 +1,10 @@
 #!/bin/sh
 # Install or update the Apple release watcher on an OpenWrt / iStoreOS router (BusyBox sh).
 # Run it on the router from a copy of this repository:
-#   sh install.sh [--bark-url <link>]... [--systems iOS,iPadOS,macOS,watchOS] [--no-luci] [--no-cron]
+#   sh install.sh [--bark-url <link>]... [--systems iOS,iPadOS,macOS,watchOS,tvOS,visionOS,audioOS] [--no-luci] [--no-cron]
 # --bark-url  a Bark link such as https://api.day.app/<key> (repeat it for several devices);
 #             --bark-key <key> is the short form for the official server.
-# --systems   the systems to watch (default: all four).
+# --systems   the systems to watch (default: all seven).
 # An existing config.json, settings.json, state.json and history.log are kept unless the matching
 # option is given. Both can also be set later on the LuCI page (服务 → Apple 更新监控).
 set -eu
@@ -41,9 +41,9 @@ curl --help all 2>/dev/null | grep -q -- '--parallel' || die 'curl is too old: -
 SETTINGS=
 if [ -n "$WATCH" ]; then
   for name in $(printf '%s' "$WATCH" | tr ',' ' '); do
-    case "$name" in iOS|iPadOS|macOS|watchOS) ;; *) die "unknown system $name (iOS, iPadOS, macOS, watchOS)";; esac
+    case "$name" in iOS|iPadOS|macOS|watchOS|tvOS|visionOS|audioOS) ;; *) die "unknown system $name";; esac
   done
-  for name in iOS iPadOS macOS watchOS; do
+  for name in iOS iPadOS macOS watchOS tvOS visionOS audioOS; do
     case ",$WATCH," in *",$name,"*) v=true;; *) v=false;; esac
     SETTINGS="${SETTINGS:+$SETTINGS,}\"$name\":$v"
   done

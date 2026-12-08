@@ -13,13 +13,18 @@ local MAX_AGE = 7*86400
 local MAX_BURST = 20
 -- Systems that can be watched. Each is queried as one reference device that still receives current updates.
 -- iPadOS uses the iOS audiences with an iPad as the device.
-local SYSTEMS = {'iOS','iPadOS','macOS','watchOS'}
+local SYSTEMS = {'iOS','iPadOS','macOS','watchOS','tvOS','visionOS','audioOS'}
 local DEVICE = {
-  iOS     = {aud='iOS',     asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPhone16,1', board='D83AP',   version='18.0', build='22A3354', min=18},
-  iPadOS  = {aud='iOS',     asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPad16,3',   board='J717AP',  version='18.0', build='22A3354', min=18},
-  macOS   = {aud='macOS',   asset='com.apple.MobileAsset.MacSoftwareUpdate', product='Mac14,2',    board='J413AP',  version='15.0', build='24A335',  min=15},
-  watchOS = {aud='watchOS', asset='com.apple.MobileAsset.SoftwareUpdate',    product='Watch7,8',   board='N217sAP', version='11.0', build='22R349',  min=11},
+  iOS      = {aud='iOS',      asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPhone16,1',       board='D83AP',   version='18.0', build='22A3354', min=18},
+  iPadOS   = {aud='iOS',      asset='com.apple.MobileAsset.SoftwareUpdate',    product='iPad16,3',         board='J717AP',  version='18.0', build='22A3354', min=18},
+  macOS    = {aud='macOS',    asset='com.apple.MobileAsset.MacSoftwareUpdate', product='Mac14,2',          board='J413AP',  version='15.0', build='24A335',  min=15},
+  watchOS  = {aud='watchOS',  asset='com.apple.MobileAsset.SoftwareUpdate',    product='Watch7,8',         board='N217sAP', version='11.0', build='22R349',  min=11},
+  tvOS     = {aud='tvOS',     asset='com.apple.MobileAsset.SoftwareUpdate',    product='AppleTV14,1',      board='J473AP',  version='18.0', build='22J357',  min=26},
+  visionOS = {aud='visionOS', asset='com.apple.MobileAsset.SoftwareUpdate',    product='RealityDevice14,1',board='N301AP',  version='2.0',  build='22N320',  min=26},
+  audioOS  = {aud='audioOS',  asset='com.apple.MobileAsset.SoftwareUpdate',    product='AudioAccessory5,1',board='B520AP',  version='18.0', build='22J357',  min=26},
 }
+-- Systems that ship from the same train: a release of one is stable evidence for the other.
+local PAIR = {iOS='iPadOS',iPadOS='iOS',tvOS='audioOS',audioOS='tvOS'}
 local function read(p) local f=io.open(p,'rb'); if not f then return nil end; local s=f:read('*a'); f:close(); return s end
 local function write(p,s) local f=assert(io.open(p,'wb')); f:write(s); f:close() end
 local function decode(s) local ok,d=pcall(json.parse,s or ''); if ok and type(d)=='table' then return d end end
@@ -107,10 +112,14 @@ local function pubtime(text)
 end
 local function rss_records(raw,enabled)
   assert(raw:find('<rss') and raw:find('</rss>'),'invalid RSS')
-  local records,stable,known,released={}, {iOS={},iPadOS={},macOS={},watchOS={}},0,{}
+  local records,stable,known,released={}, {},0,{}
+  for _,name in ipairs(SYSTEMS) do stable[name]={} end
   for item in raw:gmatch('<item[^>]*>(.-)</item>') do
     local title=xml(item:match('<title[^>]*>(.-)</title>'))
-    local system=title:match('^(iOS)%s') or title:match('^(iPadOS)%s') or title:match('^(macOS)%s') or title:match('^(watchOS)%s')
+    local system
+    for _,name in ipairs(SYSTEMS) do
+      if title:match('^'..name..'%s') then system=name; break end
+    end
     if system then
       known=known+1
       local beta=title:lower():find('beta')~=nil
@@ -122,8 +131,8 @@ local function rss_records(raw,enabled)
       local build=title:match('%(([^()]+)%)%s*$') or title
       if idstable=='stable' then
         stable[system][build]=true
-        -- iOS and iPadOS ship from the same train: a release of one is evidence for the other.
-        if system=='iOS' then stable.iPadOS[build]=true elseif system=='iPadOS' then stable.iOS[build]=true end
+        local pair=PAIR[system]
+        if pair then stable[pair][build]=true end
       end
       if enabled[system] then
         local released=xml(item:match('<pubDate[^>]*>(.-)</pubDate>'))
@@ -257,28 +266,43 @@ local function migrate(state,sources)
 end
 -- Bark targets from config.json: "bark_urls" (links such as https://api.day.app/KEY, or bare keys for the
 -- official server) or the older single "bark_key". Anything after the key in a pasted link is ignored.
+-- Targets come from "bark_keys" entries {"url","name","systems"}: a key can carry a note name and
+-- choose per system; a system that is not mentioned (or no systems table at all) receives everything.
+-- The older "bark_urls" list and the single "bark_key" still work and mean "receives everything".
 local function bark_targets(config)
   local list,seen={}, {}
-  local function add(v)
+  local function add(v,name,systems)
     if type(v)~='string' then return end
     v=v:gsub('^%s+',''):gsub('%s+$','')
     local base,key=v:match('^(https?://[^/%s]+)/([%w_%-]+)')
     if not base and v:match('^[%w_%-]+$') then base,key='https://api.day.app',v end
     if base and #key>8 and not seen[base..'/'..key] then
       seen[base..'/'..key]=true
-      list[#list+1]={base=base,key=key}
+      list[#list+1]={base=base,key=key,name=type(name)=='string' and name or '',systems=type(systems)=='table' and systems or {}}
     end
   end
   config=config or {}
-  if type(config.bark_urls)=='table' then for _,v in ipairs(config.bark_urls) do add(v) end end
+  if type(config.bark_keys)=='table' then
+    for _,e in ipairs(config.bark_keys) do
+      if type(e)=='table' then add(e.url,e.name,e.systems) end
+    end
+  end
+  if #list==0 and type(config.bark_urls)=='table' then for _,v in ipairs(config.bark_urls) do add(v) end end
   if #list==0 then add(config.bark_key) end
   return list
 end
 -- Sends to every target. Succeeds when at least one accepted it; returns accepted, total and the
 -- failures (by position, never the key).
-local function push(title,body,url)
-  local targets=bark_targets(load(ROOT..'/config.json'))
-  if #targets==0 then error('no Bark link configured',0) end
+-- system (when given) filters the targets: a key that opted out of this system is skipped.
+-- With no eligible key the message goes nowhere on purpose and the call succeeds quietly.
+local function push(title,body,url,system)
+  local all=bark_targets(load(ROOT..'/config.json'))
+  if #all==0 then error('no Bark link configured',0) end
+  local targets={}
+  for _,t in ipairs(all) do
+    if system==nil or t.systems[system]~=false then targets[#targets+1]=t end
+  end
+  if #targets==0 then return 0,0,{} end
   local accepted,failures=0,{}
   for i,t in ipairs(targets) do
     local ok,err=pcall(function()
@@ -291,7 +315,7 @@ local function push(title,body,url)
       local response=decode(http(t.base..'/push',{device_key=t.key,title=title,body=body,group='Apple 系统更新',url=url,isArchive='1'},true))
       assert(response and tonumber(response.code)==200,'Bark rejected push')
     end)
-    if ok then accepted=accepted+1 else failures[#failures+1]='地址 '..i..'：'..tostring(err):gsub('^.-:%d+: ','') end
+    if ok then accepted=accepted+1 else failures[#failures+1]=(t.name~='' and t.name or ('地址 '..i))..'：'..tostring(err):gsub('^.-:%d+: ','') end
   end
   if accepted==0 then error(table.concat(failures,'；'),0) end
   return accepted,#targets,failures
@@ -317,12 +341,22 @@ local function selftest()
   assert(#w==2 and w[1].id=='watchOS|stable|22U95' and w[2].title=='watchOS 27.2.1 (24S132)')
   assert(vle(vtuple('11.6.1'),vtuple('11.6.2')) and vle(vtuple('27.2'),vtuple('27.2.0')) and not vle(vtuple('27.10'),vtuple('27.9.9')) and #vtuple('x')==0)
   local _,_,rel=rss_records(feed,{})
-  assert(#rel==2 and rel[1].system=='iPadOS' and rel[1].version=='27.2' and rel[2].system=='macOS' and rel[2].version=='27.1')
+  assert(#rel==3 and rel[1].system=='iPadOS' and rel[1].version=='27.2' and rel[2].system=='macOS' and rel[2].version=='27.1' and rel[3].system=='tvOS' and rel[3].version=='27.2')
+  -- tvOS / visionOS / audioOS feed entries are classified like the others when watched
+  local tv=rss_records('<rss><item><title>tvOS 27.2 (24K1)</title></item><item><title>visionOS 27.3 beta 2 (24N5298d)</title></item><item><title>audioOS 27.2 (24K1)</title></item></rss>',{tvOS=true,visionOS=true,audioOS=true})
+  assert(#tv==3 and tv[1].id=='tvOS|stable|24K1' and tv[2].id=='visionOS|dev|24N5298d' and tv[3].system=='audioOS')
   local t=bark_targets({bark_key='key-123456789'})
   assert(#t==1 and t[1].base=='https://api.day.app' and t[1].key=='key-123456789')
   t=bark_targets({bark_key='ignored-when-urls-exist',bark_urls={' https://api.day.app/AbCdEf123456/ ','https://api.day.app/AbCdEf123456/标题/内容','http://bark.lan:8080/selfhosted-key-1','bare-key-12345','https://api.day.app/short','ftp://x/y-123456789',42}})
   assert(#t==3 and t[1].base=='https://api.day.app' and t[1].key=='AbCdEf123456' and t[2].base=='http://bark.lan:8080' and t[2].key=='selfhosted-key-1' and t[3].key=='bare-key-12345')
   assert(#bark_targets({})==0 and #bark_targets(nil)==0)
+  -- bark_keys entries: url normalization, note name, per-system choice; they win over the old formats
+  t=bark_targets({bark_urls={'https://api.day.app/old-000000001'},bark_keys={
+    {url=' https://api.day.app/AbCdEf123456/标题 ',name='主力机',systems={macOS=false}},
+    {url='bare-key-12345'},
+    {url='https://api.day.app/AbCdEf123456',name='重复的去重'},
+    {url='bad'},42}})
+  assert(#t==2 and t[1].key=='AbCdEf123456' and t[1].name=='主力机' and t[1].systems.macOS==false and t[2].key=='bare-key-12345' and t[2].name=='' and t[2].systems.macOS==nil)
   local ota=ota_records('{"Assets":[{"Build":"24B156","OSVersion":"9.9.27.2.1","SUDocumentationID":"iOS2721Long"}]}','iOS','release',function() return nil end)
   assert(#ota==1 and ota[1].id=='iOS|stable|24B156' and ota[1].title=='iOS 27.2.1 (24B156)')
   local function kinds(isseed,doc,st,expect_n)
@@ -407,11 +441,9 @@ if not FIXTURES and os.time()-lastrefresh>86400 then
     log('Audience registry refresh failed; using saved registry')
   end
 end
-local stableset={iOS={},iPadOS={},macOS={},watchOS={}}
-local stableok={iOS=true,iPadOS=true,macOS=true,watchOS=true}
-local PAIR={iOS='iPadOS',iPadOS='iOS'}
+local stableset,stableok,stablever={},{},{}
+for _,name in ipairs(SYSTEMS) do stableset[name]={}; stableok[name]=true; stablever[name]={} end
 -- highest released version seen in this run, per system and major version
-local stablever={iOS={},iPadOS={},macOS={},watchOS={}}
 local function note_released(system,version)
   local t=vtuple(version)
   if not t[1] then return end
@@ -622,13 +654,13 @@ local function process(source)
       print('WOULD NOTIFY: '..r.channel..' | '..r.title..' | '..source.id)
       state.seen[r.id]=true
     else
-      local sent,accepted,total=pcall(push,'Apple 系统更新 · '..r.channel,body,r.url)
+      local sent,accepted,total,failures=pcall(push,'Apple 系统更新 · '..r.channel,body,r.url,r.system)
       if sent then
         state.seen[r.id]=true
         state.first[r.id]={at=os.time(),by=source.id}
         status.new=status.new+1; delivered=delivered+1
         hist('NOTIFY '..source.id..' | '..r.channel..' | '..r.title)
-        if accepted<total then hist('PUSH-PARTIAL '..r.title..' | '..accepted..'/'..total..' 个地址收到') end
+        if accepted<total then hist('PUSH-PARTIAL '..r.title..' | '..accepted..'/'..total..' 个地址收到：'..table.concat(failures,'；')) end
         health.pushfail[r.id]=nil
         save(statepath,state)
         log('Notified: '..r.title)

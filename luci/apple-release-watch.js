@@ -9,8 +9,10 @@
 const ROOT = '/root/apple-release-watch';
 const STATUS = '/tmp/apple-release-watch/status.json';
 const RUN = ROOT + '/run.sh';
-const SYSTEMS = [ 'iOS', 'iPadOS', 'macOS', 'watchOS' ];
-const SYSTEM_LABEL = { iOS: 'iOS（iPhone）', iPadOS: 'iPadOS（iPad）', macOS: 'macOS（Mac）', watchOS: 'watchOS（Apple Watch）' };
+const SYSTEMS = [ 'iOS', 'iPadOS', 'macOS', 'watchOS', 'tvOS', 'visionOS', 'audioOS' ];
+const SYSTEM_LABEL = { iOS: 'iOS（iPhone）', iPadOS: 'iPadOS（iPad）', macOS: 'macOS（Mac）', watchOS: 'watchOS（Apple Watch）',
+	tvOS: 'tvOS（Apple TV）', visionOS: 'visionOS（Vision Pro）', audioOS: 'audioOS（HomePod）' };
+const SYSTEM_SHORT = { iOS: 'iOS', iPadOS: 'iPadOS', macOS: 'macOS', watchOS: 'watchOS', tvOS: 'tvOS', visionOS: 'visionOS', audioOS: 'audioOS' };
 const NAMES = SYSTEMS.join('|');
 
 function sourceLabel(id) {
@@ -47,17 +49,28 @@ function normalizeLink(value) {
 	return null;
 }
 
-function barkLinks(text) {
+// One entry per key: the normalized link, its note name and the systems it wants
+// (no entry for a system means it is received). The older bark_urls list and the
+// single bark_key still open as entries that receive everything.
+function barkEntries(text) {
 	const config = parseJSON(text) || {};
 	const out = [];
-	(Array.isArray(config.bark_urls) ? config.bark_urls : []).forEach(function(v) {
-		const link = normalizeLink(v);
-		if (link && out.indexOf(link) < 0) out.push(link);
+	const seen = {};
+	const add = function(url, name, systems) {
+		const link = normalizeLink(url);
+		if (!link || seen[link]) return;
+		seen[link] = true;
+		const sys = {};
+		if (systems && typeof systems === 'object')
+			SYSTEMS.forEach(function(n) { if (systems[n] === false) sys[n] = false; });
+		out.push({ url: link, name: typeof name === 'string' ? name : '', systems: sys });
+	};
+	(Array.isArray(config.bark_keys) ? config.bark_keys : []).forEach(function(e) {
+		if (e && typeof e === 'object') add(e.url, e.name, e.systems);
 	});
-	if (!out.length && config.bark_key) {
-		const link = normalizeLink(config.bark_key);
-		if (link) out.push(link);
-	}
+	if (!out.length)
+		(Array.isArray(config.bark_urls) ? config.bark_urls : []).forEach(function(v) { add(v); });
+	if (!out.length && config.bark_key) add(config.bark_key);
 	return out;
 }
 
@@ -115,7 +128,7 @@ return view.extend({
 			  status ? '耗时 ' + (status.duration != null ? status.duration : '?') + ' 秒' + (status.retried ? '，重试 ' + status.retried.length + ' 个源' : '') : '安装后的第一次检查会建立基线，不推送' ],
 			[ '抓取源', status ? (sources.length - failed.length) + ' / ' + sources.length + ' 正常' : '—',
 			  failed.length ? '失败：' + failed.map(sourceLabel).join('、') : status ? '全部可用' : '' ],
-			[ 'Bark 推送', links.length ? tag('已配置 ' + links.length + ' 个地址', 'ok') : tag('未配置', 'bad'), links.length ? '在下面查看和修改' : '填写 Bark 推送地址后才会推送' ]
+			[ 'Bark 推送', links.length ? tag('已配置 ' + links.length + ' 个密钥', 'ok') : tag('未配置', 'bad'), links.length ? '在下面查看和修改' : '填写 Bark 推送密钥后才会推送' ]
 		];
 		return E('div', { 'id': 'arw-summary', 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px' },
 			cells.map(function(c) {
@@ -140,25 +153,40 @@ return view.extend({
 		]);
 	},
 
-	barkRow: function(value) {
-		const input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'style': 'flex:1;min-width:0', 'value': value || '',
+// One key per row: the link, a note name, and per-system checkboxes. A checkbox that is
+// off means this device does not receive that system's pushes; the system itself keeps
+// being watched for the other keys.
+	barkRow: function(entry) {
+		const e2 = entry || { url: '', name: '', systems: {} };
+		const input = E('input', { 'type': 'text', 'class': 'cbi-input-text arw-key-url', 'style': 'flex:1;min-width:0', 'value': e2.url || '',
 			'placeholder': 'https://api.day.app/你的Key', 'autocomplete': 'off', 'spellcheck': 'false' });
-		const row = E('div', { 'class': 'arw-bark-row', 'style': 'display:flex;gap:8px;margin-bottom:8px' }, [
-			input,
-			E('button', { 'class': 'btn cbi-button cbi-button-remove', 'click': function() { row.parentNode.removeChild(row); } }, '删除')
+		const name = E('input', { 'type': 'text', 'class': 'cbi-input-text arw-key-name', 'style': 'width:130px;flex:none', 'value': e2.name || '',
+			'placeholder': '备注名（可选）', 'maxlength': '40', 'autocomplete': 'off', 'spellcheck': 'false' });
+		const sysBoxes = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0 0' }, SYSTEMS.map(function(n) {
+			const box = E('input', { 'type': 'checkbox', 'class': 'arw-key-sys', 'data-system': n });
+			box.checked = !e2.systems || e2.systems[n] !== false;
+			return E('label', { 'style': 'display:flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;opacity:.85' }, [ box, E('span', {}, SYSTEM_SHORT[n]) ]);
+		}));
+		const row = E('div', { 'class': 'arw-bark-row', 'style': 'margin-bottom:10px;padding:8px 10px;border:1px solid rgba(128,128,128,.25);border-radius:4px' }, [
+			E('div', { 'style': 'display:flex;gap:8px' }, [
+				input, name,
+				E('button', { 'class': 'btn cbi-button cbi-button-remove', 'style': 'flex:none', 'click': function() { row.parentNode.removeChild(row); } }, '删除')
+			]),
+			sysBoxes
 		]);
 		return row;
 	},
 
-	barkSection: function(links) {
+	barkSection: function(entries) {
 		const self = this;
-		const list = E('div', { 'id': 'arw-bark-list', 'style': 'padding:0 1rem' }, (links.length ? links : [ '' ]).map(function(v) { return self.barkRow(v); }));
+		const list = E('div', { 'id': 'arw-bark-list', 'style': 'padding:0 1rem' },
+			(entries.length ? entries : [ null ]).map(function(e) { return self.barkRow(e); }));
 		return E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, 'Bark 推送地址'),
-			E('div', { 'class': 'cbi-section-descr' }, '新版本通知会推送到下面的每一个地址。填 Bark App 里的推送链接，形如 https://api.day.app/你的Key；自建 Bark 服务器的链接也可以。'),
+			E('h3', {}, 'Bark 推送密钥'),
+			E('div', { 'class': 'cbi-section-descr' }, '每行一个密钥，可以给它起备注名，并单独勾选它接收哪些系统的推送。填 Bark App 里的推送链接，形如 https://api.day.app/你的Key；自建 Bark 服务器的链接也可以。'),
 			list,
 			E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;padding:0 1rem 12px' }, [
-				E('button', { 'class': 'btn cbi-button', 'id': 'arw-bark-add', 'click': function() { list.appendChild(self.barkRow('')); } }, '添加地址'),
+				E('button', { 'class': 'btn cbi-button', 'id': 'arw-bark-add', 'click': function() { list.appendChild(self.barkRow(null)); } }, '添加密钥'),
 				E('button', { 'class': 'btn cbi-button cbi-button-positive', 'id': 'arw-bark-save', 'click': function(ev) { return self.saveBark(ev.currentTarget); } }, '保存'),
 				E('button', { 'class': 'btn cbi-button', 'id': 'arw-test', 'click': function(ev) { return self.testPush(ev.currentTarget); } }, '发送测试推送')
 			])
@@ -197,8 +225,9 @@ return view.extend({
 			if (self.filter === 'bad') return r.type === 'PUSH-FAIL' || r.type === 'PUSH-PARTIAL' || r.type === 'SOURCE-DOWN' || r.type === 'SOURCE-UP' || r.type === 'ALERT';
 			return true;
 		}).slice(0, 200);
-		const table = E('table', { 'class': 'table', 'id': 'arw-history' }, [
-			E('tr', { 'class': 'tr table-titles' }, [ E('th', { 'class': 'th' }, '时间'), E('th', { 'class': 'th' }, '事件'), E('th', { 'class': 'th' }, '内容') ])
+		// fixed height with its own scrollbar so a long history does not stretch the page
+		const table = E('table', { 'class': 'table', 'id': 'arw-history', 'style': 'table-layout:fixed;width:100%' }, [
+			E('tr', { 'class': 'tr table-titles' }, [ E('th', { 'class': 'th' }, '时间'), E('th', { 'class': 'th', 'style': 'width:110px' }, '事件'), E('th', { 'class': 'th' }, '内容') ])
 		]);
 		shown.forEach(function(r) {
 			const kind = EVENTS[r.type] || [ r.type, 'info' ];
@@ -210,7 +239,7 @@ return view.extend({
 		});
 		if (!shown.length)
 			table.appendChild(E('tr', { 'class': 'tr placeholder' }, [ E('td', { 'class': 'td' }, E('em', {}, rows.length ? '这个筛选条件下没有记录' : '还没有事件。发现新版本、源失败或恢复时会记在这里。')) ]));
-		return table;
+		return E('div', { 'id': 'arw-history-scroll', 'style': 'max-height:420px;overflow-y:auto' }, table);
 	},
 
 	// Re-reads everything, but leaves the two forms alone so that typing is not interrupted.
@@ -218,11 +247,11 @@ return view.extend({
 		const self = this;
 		return this.load().then(function(data) {
 			const status = parseJSON(data[0]);
-			self.links = barkLinks(data[2]);
+			self.links = barkEntries(data[2]);
 			const replace = function(id, node) { const old = document.getElementById(id); if (old) old.parentNode.replaceChild(node, old); };
 			replace('arw-summary', self.summary(status, self.links, !!data[3], !!data[4], enabledSystems(data[5])));
 			replace('arw-sources', self.sourceTable(status));
-			replace('arw-history', self.historyTable(parseHistory(data[1])));
+			replace('arw-history-scroll', self.historyTable(parseHistory(data[1])));
 			const pause = document.getElementById('arw-pause');
 			if (pause) pause.textContent = data[3] ? '恢复监控' : '暂停监控';
 		});
@@ -250,34 +279,42 @@ return view.extend({
 		});
 	},
 
-	// the links currently typed in, normalized; null (and the bad field marked) when one is not a Bark link
-	typedLinks: function() {
+// the keys currently typed in, normalized; null (and the bad fields marked) when one is not a Bark link
+	typedEntries: function() {
 		const out = [];
 		let bad = false;
-		document.querySelectorAll('#arw-bark-list input').forEach(function(input) {
+		document.querySelectorAll('#arw-bark-list .arw-bark-row').forEach(function(row) {
+			const input = row.querySelector('.arw-key-url');
 			input.style.borderColor = '';
 			if (!input.value.trim()) return;
 			const link = normalizeLink(input.value);
 			if (!link) { input.style.borderColor = '#dc2626'; bad = true; return; }
-			if (out.indexOf(link) < 0) out.push(link);
+			if (out.some(function(e) { return e.url === link; })) return;
+			const systems = {};
+			row.querySelectorAll('.arw-key-sys').forEach(function(box) {
+				if (!box.checked) systems[box.getAttribute('data-system')] = false;
+			});
+			out.push({ url: link, name: row.querySelector('.arw-key-name').value.trim(), systems: systems });
 		});
 		return bad ? null : out;
 	},
 
 	saveBark: function(button, quiet) {
 		const self = this;
-		const links = this.typedLinks();
-		if (!links) {
+		const entries = this.typedEntries();
+		if (!entries) {
 			ui.addNotification(null, E('p', {}, '标红的地址不是 Bark 推送链接。应形如 https://api.day.app/你的Key。'), 'error');
 			return Promise.resolve(false);
 		}
 		button.disabled = true;
-		return fs.write(ROOT + '/config.json', JSON.stringify({ bark_urls: links }) + '\n', 384).then(function() {
+		const keys = entries.map(function(e) { return { url: e.url, name: e.name, systems: e.systems }; });
+		return fs.write(ROOT + '/config.json', JSON.stringify({ bark_keys: keys }) + '\n', 384).then(function() {
+			self.links = entries;
 			const list = document.getElementById('arw-bark-list');
 			while (list.firstChild) list.removeChild(list.firstChild);
-			(links.length ? links : [ '' ]).forEach(function(v) { list.appendChild(self.barkRow(v)); });
+			(entries.length ? entries : [ null ]).forEach(function(e) { list.appendChild(self.barkRow(e)); });
 			if (!quiet)
-				ui.addNotification(null, E('p', {}, links.length ? '已保存 ' + links.length + ' 个 Bark 地址。' : '已清空 Bark 地址，之后不会推送。'), 'info');
+				ui.addNotification(null, E('p', {}, entries.length ? '已保存 ' + entries.length + ' 个 Bark 密钥。' : '已清空 Bark 密钥，之后不会推送。'), 'info');
 			return self.refresh().then(function() { return true; });
 		}).catch(function(err) {
 			ui.addNotification(null, E('p', {}, '保存失败：' + (err.message || err)), 'error');
@@ -287,9 +324,11 @@ return view.extend({
 
 	testPush: function(button) {
 		const self = this;
-		const typed = this.typedLinks();
+		const typed = this.typedEntries();
 		// test what is on screen: unsaved changes are saved first
-		const ready = (typed && JSON.stringify(typed) !== JSON.stringify(this.links))
+		const same = typed && JSON.stringify(typed.map(function(e) { return { url: e.url, name: e.name, systems: e.systems }; }))
+			=== JSON.stringify(this.links.map(function(e) { return { url: e.url, name: e.name, systems: e.systems }; }));
+		const ready = (typed && !same)
 			? this.saveBark(document.getElementById('arw-bark-save'), true) : Promise.resolve(typed !== null);
 		return ready.then(function(ok) {
 			if (!ok) {
@@ -348,13 +387,13 @@ return view.extend({
 		const self = this;
 		const status = parseJSON(data[0]);
 		const systems = enabledSystems(data[5]);
-		this.links = barkLinks(data[2]);
+		this.links = barkEntries(data[2]);
 		const filter = E('select', { 'class': 'cbi-input-select', 'id': 'arw-filter', 'change': function(ev) { self.filter = ev.target.value; return self.refresh(); } }, [
 			E('option', { 'value': 'all' }, '全部事件'), E('option', { 'value': 'new' }, '只看新版本'), E('option', { 'value': 'bad' }, '只看异常')
 		]);
 		const node = E('div', {}, [
 			E('h2', {}, 'Apple 更新监控'),
-			E('div', { 'class': 'cbi-map-descr' }, '定时查询 Apple 的发布源，发现 iOS / iPadOS / macOS / watchOS 新的正式版、RC、开发者测试版或公测版时，通过 Bark 推送到手机。'),
+			E('div', { 'class': 'cbi-map-descr' }, '定时查询 Apple 的发布源，发现新的正式版、RC、开发者测试版或公测版时，通过 Bark 推送到手机；每个密钥可以单独选择接收哪些系统。'),
 			this.summary(status, this.links, !!data[3], !!data[4], systems),
 			E('div', { 'class': 'cbi-section' }, [
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px' }, [
