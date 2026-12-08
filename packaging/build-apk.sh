@@ -23,9 +23,9 @@ cp packaging/postinst "$WORK-scr/post-install"
 cp packaging/prerm "$WORK-scr/pre-deinstall"
 mkdir -p dist
 apk mkpkg \
-  --info "pkgname:apple-release-watch" \
-  --info "pkgver:${VERSION}-r0" \
-  --info "pkgdesc:Watches Apple's release sources for new iOS/iPadOS/macOS/watchOS/tvOS/visionOS/audioOS builds and pushes them to Bark, with per-key system subscriptions." \
+  --info "name:apple-release-watch" \
+  --info "version:${VERSION}-r0" \
+  --info "description:Watches Apple's release sources for new iOS/iPadOS/macOS/watchOS/tvOS/visionOS/audioOS builds and pushes them to Bark, with per-key system subscriptions." \
   --info "arch:noarch" \
   --info "depend:lua" \
   --info "depend:luci-lib-jsonc" \
