@@ -7,20 +7,17 @@ permissions:
 jobs:
   packages:
     runs-on: ubuntu-latest
-    container: alpine:edge
     steps:
-      - run: apk add --no-cache bash tar gzip git curl jq openssh-client git-github-actions 2>/dev/null || apk add --no-cache bash tar gzip curl jq
       - uses: actions/checkout@v4
       - name: build ipk and apk
         run: |
           v="${GITHUB_REF_NAME#v}"
           sh packaging/build-ipk.sh "$v"
-          sh packaging/build-apk.sh "$v"
+          docker run --rm -v "$PWD:/w" -w /w alpine:edge sh packaging/build-apk.sh "$v"
       - name: publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          apk add --no-cache github-cli 2>/dev/null || true
           v="${GITHUB_REF_NAME#v}"
           notes=$(awk "/^## ${v//./\\.}$/{f=1;next} /^## /{f=0} f" CHANGELOG.md)
           gh release create "$GITHUB_REF_NAME" dist/*.ipk dist/*.apk \
