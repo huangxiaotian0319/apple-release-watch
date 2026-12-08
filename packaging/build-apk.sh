@@ -27,9 +27,9 @@ apk mkpkg \
   --info "version:${VERSION}-r0" \
   --info "description:Watches Apple's release sources for new iOS/iPadOS/macOS/watchOS/tvOS/visionOS/audioOS builds and pushes them to Bark, with per-key system subscriptions." \
   --info "arch:noarch" \
-  --info "depend:lua" \
-  --info "depend:luci-lib-jsonc" \
-  --info "depend:curl" \
+  --info "depends:lua" \
+  --info "depends:luci-lib-jsonc" \
+  --info "depends:curl" \
   --script "post-install:$WORK-scr/post-install" \
   --script "pre-deinstall:$WORK-scr/pre-deinstall" \
   --files "$WORK" \
