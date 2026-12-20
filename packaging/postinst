@@ -1,13 +1,23 @@
 #!/bin/sh
 ROOT=/root/apple-release-watch
 line="* * * * * $ROOT/run.sh --scheduled >/tmp/apple-release-watch-last.log 2>&1"
-if ! crontab -l 2>/dev/null | grep -qF "$ROOT/run.sh --scheduled"; then
-  (crontab -l 2>/dev/null; echo "$line") | crontab -
+if ! jobs=$(LC_ALL=C crontab -l 2>&1); then
+  case "$jobs" in
+    ''|*'no crontab for '*|*'No such file or directory'*) jobs= ;;
+    *) echo 'cannot read crontab' >&2; exit 1 ;;
+  esac
 fi
-/etc/init.d/cron enable >/dev/null 2>&1 || :
-/etc/init.d/cron restart >/dev/null 2>&1 || :
-rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
-/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || :
+if ! printf '%s\n' "$jobs" | grep -v '^[[:space:]]*#' | grep -qF "$ROOT/run.sh --scheduled"; then
+  { [ -z "$jobs" ] || printf '%s\n' "$jobs"; printf '%s\n' "$line"; } | crontab - || exit 1
+  crontab -l 2>/dev/null | grep -qxF "$line" || { echo 'cron entry was not installed' >&2; exit 1; }
+  /etc/init.d/cron enable >/dev/null 2>&1 || :
+  /etc/init.d/cron restart >/dev/null 2>&1 || :
+fi
+# On upgrade the menu and ACL are already registered; leave running services alone.
+if [ -z "${2:-}" ]; then
+  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+  /etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || :
+fi
 # first install only: silent baseline, no pushes; errors here must not fail the installation
 if [ ! -f "$ROOT/state.json" ]; then
   "$ROOT/run.sh" >/dev/null 2>&1 || :

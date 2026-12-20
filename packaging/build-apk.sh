@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 VERSION=${1:-$(sed -n 's/^## \([0-9][0-9.]*\).*/\1/p' CHANGELOG.md | head -1)}
 [ -n "$VERSION" ] || { echo "no version found" >&2; exit 1; }
-apk mkpkg --help >/dev/null 2>&1 || apk mkpkg 2>&1 | grep -q . || { echo "apk mkpkg is required (apk-tools 3)" >&2; exit 1; }
+apk mkpkg --help 2>&1 | grep -q 'Usage: apk mkpkg' || { echo "apk mkpkg is required (apk-tools 3)" >&2; exit 1; }
 OUT=dist/apple-release-watch-${VERSION}-r0.apk
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK" "$WORK-scr"' EXIT
@@ -27,10 +27,9 @@ apk mkpkg \
   --info "version:${VERSION}-r0" \
   --info "description:Watches Apple's release sources for new iOS/iPadOS/macOS/watchOS/tvOS/visionOS/audioOS builds and pushes them to Bark, with per-key system subscriptions." \
   --info "arch:noarch" \
-  --info "depends:lua" \
-  --info "depends:luci-lib-jsonc" \
-  --info "depends:curl" \
+  --info "depends:lua luci-lib-jsonc curl" \
   --script "post-install:$WORK-scr/post-install" \
+  --script "post-upgrade:$WORK-scr/post-install" \
   --script "pre-deinstall:$WORK-scr/pre-deinstall" \
   --files "$WORK" \
   --output "$OUT"

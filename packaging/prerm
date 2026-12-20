@@ -1,5 +1,7 @@
 #!/bin/sh
 ROOT=/root/apple-release-watch
+# opkg calls prerm on upgrades too. Keep the lock, health and cron entry intact.
+[ "${1:-}" != upgrade ] || exit 0
 # config.json, settings.json, state.json and history.log are not owned by the package:
 # removing or upgrading keeps them in /root/apple-release-watch.
 if crontab -l 2>/dev/null | grep -qF "$ROOT/run.sh"; then

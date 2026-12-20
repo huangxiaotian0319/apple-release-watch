@@ -18,7 +18,7 @@
 
 ## 它查什么
 
-每一轮用一次 `curl --parallel` 并行请求全部源，失败的源在同一轮内重试一次：
+每一轮用一次 `curl --parallel` 并行请求全部源，失败的请求在同一轮内最多重试两次：
 
 | 源 | 内容 |
 |---|---|
@@ -62,7 +62,7 @@ cron 每分钟调用一次 `run.sh --scheduled`，由脚本决定是否真的检
 ## 需要什么
 
 - OpenWrt / iStoreOS（实测 iStoreOS 25.12，x86/64），有 `lua`、Lua 模块 `luci.jsonc`、`curl` 7.66 以上、
-  `logger`、cron。装了 LuCI 的系统一般都满足。
+  `sha256sum`、`logger`、cron。装了 LuCI 的系统一般都满足。
 - 手机上的 Bark App 和它的设备 Key。
 - 路由器能访问 `gdmf.apple.com`、`developer.apple.com`、`raw.githubusercontent.com` 和 `api.day.app`。
 
@@ -79,7 +79,7 @@ cron 每分钟调用一次 `run.sh --scheduled`，由脚本决定是否真的检
 | OpenWrt 最新开发快照、iStoreOS 25.x | apk | `.apk` |
 
 ```sh
-# opkg 体系：
+# 以 2.4 为例，按实际下载的版本替换文件名。opkg 体系：
 opkg install apple-release-watch_2.4_all.ipk
 # apk 体系（自己下载的包需要 --allow-untrusted）：
 apk add --allow-untrusted apple-release-watch-2.4-r0.apk
@@ -128,7 +128,11 @@ ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://
 `systems` 里写 `false` 的系统不会推给这个密钥；没写到的系统都会推送（`systems` 为空就是全部接收）。
 写链接或只写 Key 都可以（只写 Key 表示官方服务器）；自建 Bark 服务器的链接也可以，包括内网的 http 地址。
 旧格式 `{"bark_urls": [...]}` 和 `{"bark_key": "..."}` 仍然有效，其中的地址接收全部系统的推送。
-一条通知只要有一个地址接受就算送达；全部失败时下一轮重试。某个系统没有任何密钥接收时，通知安静地不发送。
+某个系统没有任何密钥接收时，只记录构建，不记为已推送。部分地址失败时，只补发给仍订阅的失败地址；
+更改备注或排序不影响补发，删除地址后不会把它的补发转给新地址。所有地址都失败时，按当前配置重试。
+合并推送时，每台设备只会看到它订阅的系统的条数和标题，没有匹配项就不推送。
+待补发的版本和汇总保存在 `state.json`，只用地址摘要区分设备，不保存密钥。即使 Apple 已撤下也会重试，最长 7 天；
+关闭对应系统会取消待发通知。失败后至少等 1、2、4、8… 分钟再试，间隔上限 1 小时，到期后在下一轮检查时补发。
 
 `settings.json`——监控哪些系统，没有写到的系统视为打开：
 
@@ -140,7 +144,7 @@ ssh root@192.168.1.1 'sh /tmp/apple-release-watch/install.sh --bark-url https://
 
 重新登录 LuCI 后在 **服务 → Apple 更新监控**：
 
-- 状态：是否在运行、监控哪些系统、最近一次检查、多少个源正常、配置了几个 Bark 地址。
+- 状态：是否在运行、监控哪些系统、最近一次检查、多少个源正常、配置了几个 Bark 地址、多少条版本通知待补发。
 - **监控的系统**：七个系统的开关，决定查询哪些系统，改动立即保存并马上检查一次。
 - **Bark 推送密钥**：每行一个密钥，可以填备注名、单独勾选它接收哪些系统的推送，可以添加、删除，并发送测试推送。
 - 每个源当前提供的版本，失败的源显示错误。
@@ -159,7 +163,7 @@ Bark 链接在页面上明文显示，能登录路由器后台的人都能看到
 | `/root/apple-release-watch/run.sh` | cron 入口：时间判断、暂停开关、防重叠锁 |
 | `/root/apple-release-watch/config.json` | Bark 推送地址（权限 600） |
 | `/root/apple-release-watch/settings.json` | 监控哪些系统 |
-| `/root/apple-release-watch/state.json` | 已推送过的构建（去重状态） |
+| `/root/apple-release-watch/state.json` | 已记录的构建（去重状态）及待重试的构建 |
 | `/root/apple-release-watch/history.log` | 事件记录，超过 256 KB 轮转为 `history.log.1` |
 | `/root/apple-release-watch/disabled` | 存在时暂停定时检查 |
 | `/root/apple-release-watch/apple-root.pem` | Apple Root CA，只用于校验 `gdmf.apple.com` |
@@ -176,8 +180,9 @@ Bark 链接在页面上明文显示，能登录路由器后台的人都能看到
 |---|---|
 | `NOTIFY` | 发现新构建并已推送 |
 | `ALSO` | 另一个源随后也看到了同一构建，附带晚了多少分钟 |
-| `PUSH-FAIL` | 所有地址都推送失败，下一轮重试（每个构建只记一次） |
-| `PUSH-PARTIAL` | 已送达，但有的地址没有接受 |
+| `PUSH-FAIL` | 所有地址都推送失败，等待重试 |
+| `PUSH-PARTIAL` | 部分地址未接受，只对这些地址重试 |
+| `PUSH-RETRY` | 之前部分失败的推送已向一个或多个地址补发成功 |
 | `SYSTEM-ON` / `SYSTEM-OFF` | 打开（并建立基线）/ 关闭了某个系统 |
 | `SOURCE-DOWN` / `SOURCE-UP` | 某个源重试后仍失败 / 恢复 |
 | `ALERT` | 某个源连续失败 30 分钟后的告警推送，以及恢复推送 |
@@ -207,7 +212,6 @@ logread -e apple-release-watch
   20 个条目时合并成一条推送。停机或暂停超过 7 天后，期间发布的版本因此不会补推。
 - 发布源里的发布时间是 Apple 标注的时间，不等于 OTA 服务器实际放出更新的时间；监控记录的是自己第一次看到的时间。
   要核对某个时间段监控有没有在查，看 `runs.log`。
-- 配置了多个 Bark 地址时，某个地址临时失败不会单独补发给它。
 - watchOS 的正式版通道同时提供两条线（例如给老 iPhone 配对用的 watchOS 11 和最新的 watchOS），两条线的
   更新都会推送。
 - 没有 Apple Silicon 之前机型的区分；tvOS/audioOS 没有 RSS 之外的公开测试通道区分（audioOS 没有开发者通道）。

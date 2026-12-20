@@ -36,6 +36,7 @@ while [ $# -gt 0 ]; do
 done
 command -v lua >/dev/null || die 'lua is not installed (opkg/apk: lua)'
 command -v curl >/dev/null || die 'curl is not installed'
+command -v sha256sum >/dev/null || die 'sha256sum is not installed'
 lua -e 'require("luci.jsonc")' 2>/dev/null || die 'the Lua module luci.jsonc is missing (package luci-lib-jsonc)'
 curl --help all 2>/dev/null | grep -q -- '--parallel' || die 'curl is too old: --parallel is required (curl 7.66+)'
 SETTINGS=
@@ -74,18 +75,25 @@ fi
 
 if [ "$CRON" = 1 ]; then
   line="* * * * * $ROOT/run.sh --scheduled >/tmp/apple-release-watch-last.log 2>&1"
-  if ! crontab -l 2>/dev/null | grep -qF "$ROOT/run.sh --scheduled"; then
-    (crontab -l 2>/dev/null; echo "$line") | crontab -
-    /etc/init.d/cron enable >/dev/null 2>&1 || :
-    /etc/init.d/cron restart >/dev/null 2>&1 || :
+  if ! jobs=$(LC_ALL=C crontab -l 2>&1); then
+    case "$jobs" in
+      ''|*'no crontab for '*|*'No such file or directory'*) jobs= ;;
+      *) die 'cannot read crontab' ;;
+    esac
+  fi
+  if ! printf '%s\n' "$jobs" | grep -v '^[[:space:]]*#' | grep -qF "$ROOT/run.sh --scheduled"; then
+    { [ -z "$jobs" ] || printf '%s\n' "$jobs"; printf '%s\n' "$line"; } | crontab -
+    crontab -l 2>/dev/null | grep -qxF "$line" || die 'cron entry was not installed'
+    "$PREFIX/etc/init.d/cron" enable >/dev/null 2>&1 || :
+    "$PREFIX/etc/init.d/cron" restart >/dev/null 2>&1 || :
     say 'cron entry added (every minute; run.sh decides when to check)'
   fi
 fi
 
-if [ -f "$ROOT/config.json" ]; then
-  # The first run records what is current without notifying; later runs notify only about new builds.
-  "$ROOT/run.sh" || say 'the first check reported errors; they are retried on the next run'
-else
+if [ ! -f "$ROOT/config.json" ]; then
   say "No Bark link yet: set it on the LuCI page, or rerun with --bark-url <link>."
+elif [ ! -f "$ROOT/state.json" ]; then
+  # Never force a check (or send notifications) on upgrade, including a paused installation.
+  "$ROOT/run.sh" || say 'the first check reported errors; they are retried on the next run'
 fi
 say "Installed in $ROOT."

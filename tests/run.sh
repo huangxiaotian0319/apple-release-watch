@@ -8,6 +8,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PROJ=$(dirname "$HERE")
 LIVE=$HERE/fixtures/live
 STATE_FIXTURE=$HERE/fixtures/state-router.json
+SNAP=$(mktemp -d) || exit 1
+trap 'rm -rf "$SNAP"' EXIT
 export LUA_PATH="$HERE/?.lua;;"
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); echo "PASS $1"; }
@@ -15,6 +17,7 @@ no(){ FAIL=$((FAIL+1)); echo "FAIL $1 ${2:-}"; }
 
 R= T= FIX=
 newroot(){
+  unset NOWT
   R=$(mktemp -d)/root; T=$(mktemp -d)/tmp
   mkdir -p "$R" "$T"
   echo '{"bark_key":"test-key-123456"}' > "$R/config.json"
@@ -23,6 +26,7 @@ newroot(){
   cp "$PROJ/audiences.json" "$PROJ/apple-root.pem" "$R/"
   FIX=$LIVE
 }
+advance(){ NOWT=$(( ${NOWT:-1794268800} + ${1:-60} )); }
 cleanup(){ [ -n "$R" ] && rm -rf "$(dirname "$R")"; [ -n "$T" ] && rm -rf "$(dirname "$T")"; R= T= FIX=; }
 runw(){
   if [ -n "$FIX" ]; then export APPLE_WATCH_FIXTURES="$FIX"; else unset APPLE_WATCH_FIXTURES; fi
@@ -84,14 +88,14 @@ PY
   else no upgrade-silent state; fi
 else no upgrade-silent "rc=$RC pushes=$NP"; cat "$T/out" "$T/err"; fi
 # snapshot quiet migrated state for later cases
-cp "$R/state.json" /tmp/arw-state-quiet.json
-cp "$R/history.log" /tmp/arw-history-quiet.log 2>/dev/null || true
+cp "$R/state.json" "$SNAP/quiet.json"
+cp "$R/history.log" "$SNAP/history.log" 2>/dev/null || true
 cleanup
 
 # ---------- 3. second run identical ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
-cp /tmp/arw-history-quiet.log "$R/history.log" 2>/dev/null || true
+cp "$SNAP/quiet.json" "$R/state.json"
+cp "$SNAP/history.log" "$R/history.log" 2>/dev/null || true
 BEFORE=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
 INO1=$(ls -i "$R/state.json" | awk '{print $1}')
 HBEFORE=$([ -f "$R/history.log" ] && wc -l < "$R/history.log" | tr -d ' ' || echo 0)
@@ -102,12 +106,12 @@ INO2=$(ls -i "$R/state.json" | awk '{print $1}')
 HAFTER=$([ -f "$R/history.log" ] && wc -l < "$R/history.log" | tr -d ' ' || echo 0)
 NP=$(pcount)
 if [ $RC -eq 0 ] && [ "$NP" = 0 ] && [ "$BEFORE" = "$AFTER" ] && [ "$HBEFORE" = "$HAFTER" ] && [ "$INO1" = "$INO2" ]; then ok second-run; else no second-run "rc=$RC pushes=$NP state=$BEFORE/$AFTER inode=$INO1/$INO2 hist=$HBEFORE/$HAFTER"; fi
-cp "$R/state.json" /tmp/arw-state-quiet.json   # refresh snapshot (should equal)
+cp "$R/state.json" "$SNAP/quiet.json"   # refresh snapshot (should equal)
 cleanup
 
 # ---------- 4. new stable release ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -125,12 +129,11 @@ assert '正式版' in p['title'] and 'iOS 27.2.1 (24B156)' in p['body'] and '来
 print('ok')
 PY
 then ok new-stable; else no new-stable "pushes=$NP"; cat "$T/pushes.log" 2>/dev/null; fi
-cp "$R/state.json" /tmp/arw-state-case4.json
 cleanup
 
 # ---------- 5. OTA first, then RSS ALSO ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -167,7 +170,7 @@ rm -rf "$FD"; cleanup
 
 # ---------- 6. old mislabel fixed ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p)); s['seen'].pop('iOS|public|23H131',None); json.dump(s,open(p,'w'))
@@ -179,7 +182,7 @@ cleanup
 
 # ---------- 7. RC pair ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -200,12 +203,11 @@ assert 'macOS 26.7.4 公测 RC (25G422)' in pub[0]['body'] and '来源：macOS-p
 print('ok')
 PY
 then ok rc-pair; else no rc-pair "pushes=$NP"; cat "$T/pushes.log" 2>/dev/null; fi
-cp "$R/state.json" /tmp/arw-state-case7.json
 cleanup
 
 # ---------- 8. deferral while macOS-release down ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -232,7 +234,7 @@ rm -rf "$FD"; cleanup
 
 # ---------- 9. failed push stays pending ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p)); s['seen'].pop('iOS|dev|24C5049f',None); json.dump(s,open(p,'w'))
@@ -249,14 +251,32 @@ PY
 KEYGONE=$?
 if [ "$NP" = 0 ] && [ "$PF" = 1 ] && [ $KEYGONE -eq 0 ]; then ok push-pending; else no push-pending "pushes=$NP pushfail=$PF keygone=$KEYGONE"; fi
 rm -f "$T/push-fail"
+advance
 runw
 NP=$(pcount)
 if [ "$NP" = 1 ]; then ok push-retry; else no push-retry "pushes=$NP"; cat "$T/pushes.log" 2>/dev/null; fi
 cleanup
 
+# A build can disappear from the catalog between a failed push and the next poll.
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"
+echo '{"Assets":[{"Build":"24D5048a","OSVersion":"27.4"}]}' > "$T/offer"
+mkfix "$T/fx" "iOS-public-27=$T/offer"; FIX="$T/fx"
+touch "$T/push-fail"; runw; FAILED=$?
+echo '{"Assets":[]}' > "$T/offer"
+rm -f "$T/push-fail"
+advance
+runw --dry-run; DRY_COUNT=$(pcount)
+runw; RETRIED=$?; runw
+if [ "$FAILED" = 1 ] && [ "$DRY_COUNT" = 0 ] && [ "$RETRIED" = 0 ] && [ "$(pcount)" = 1 ] \
+   && grep -q '24D5048a' "$T/pushes.log" && state_has 'iOS|public|24D5048a' >/dev/null; then
+  ok withdrawn-build-retry-once
+else no withdrawn-build-retry-once; fi
+cleanup
+
 # ---------- 10. beta pair ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -281,8 +301,8 @@ cleanup
 
 # ---------- 11. source-down alert + recovery ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
-NOW=$(python3 -c 'import time;print(int(time.time()))')
+cp "$SNAP/quiet.json" "$R/state.json"
+NOW=1794268800
 python3 - "$T/health.json" "$NOW" <<'PY'
 import json,sys
 json.dump({'down':{'iOS-public-27':{'since':int(sys.argv[2])-1900,'error':'fixture missing','alerted':False}},'pushfail':{}},open(sys.argv[1],'w'))
@@ -308,9 +328,13 @@ if [ "$NP" = 0 ]; then ok alert-once; else no alert-once "pushes=$NP"; cat "$T/p
 # restore -> recovery push
 FIX=$LIVE
 rm -f "$T/pushes.log"
+touch "$T/push-fail"; runw; FAILED=$?
+rm -f "$T/push-fail"
+advance
+runw
 runw
 NP=$(pcount)
-if [ "$NP" = 1 ] && python3 - "$T/pushes.log" <<'PY'
+if [ "$FAILED" = 1 ] && [ "$NP" = 1 ] && python3 - "$T/pushes.log" <<'PY'
 import json,sys
 ps=[json.loads(l) for l in open(sys.argv[1])]
 assert len(ps)==1 and '已恢复' in ps[0]['title'] and 'iOS-public-27' in ps[0]['body'],ps
@@ -348,7 +372,7 @@ rm -rf "$FD"; cleanup
 
 # ---------- 13. dry-run ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 python3 - "$R/state.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
@@ -357,11 +381,13 @@ json.dump(s,open(p,'w'))
 PY
 SBEFORE=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
 HBEFORE=$([ -f "$R/history.log" ] && wc -l < "$R/history.log" | tr -d ' ' || echo 0)
+echo '{"last":"keep"}' > "$T/status.json"
 runw --dry-run
 WN=$(grep -c 'WOULD NOTIFY' "$T/out" || true)
 SAFTER=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
 HAFTER=$([ -f "$R/history.log" ] && wc -l < "$R/history.log" | tr -d ' ' || echo 0)
-if [ "$WN" = 1 ] && [ "$SBEFORE" = "$SAFTER" ] && [ "$HBEFORE" = "$HAFTER" ] && [ ! -f "$T/pushes.log" ]; then ok dry-run; else no dry-run "wn=$WN state=$SBEFORE/$SAFTER hist=$HBEFORE/$HAFTER pushes=$(pcount)"; cat "$T/out"; fi
+if [ "$WN" = 1 ] && [ "$SBEFORE" = "$SAFTER" ] && [ "$HBEFORE" = "$HAFTER" ] && [ ! -f "$T/pushes.log" ] \
+   && grep -q '"keep"' "$T/status.json" && [ -s "$T/dry-status.json" ]; then ok dry-run; else no dry-run "wn=$WN state=$SBEFORE/$SAFTER hist=$HBEFORE/$HAFTER pushes=$(pcount)"; cat "$T/out"; fi
 cleanup
 
 # ---------- 16. iPadOS and watchOS switched on for a running installation ----------
@@ -374,7 +400,7 @@ json.dump(s,open(p,'w'))
 PY
 }
 newroot; allsystems
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 runw; RC=$?
 if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && grep -q 'CHECK COMPLETE sources=40 errors=0 new=0 baseline=false' "$T/out" \
    && grep -q 'SYSTEM-ON iPadOS,watchOS,tvOS,visionOS,audioOS | baseline' "$R/history.log" && python3 - "$R/state.json" "$T/status.json" <<'PY'
@@ -399,7 +425,7 @@ B1=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f
 runw
 B2=$(md5 -q "$R/state.json" 2>/dev/null || md5sum "$R/state.json" | cut -d' ' -f1)
 if [ "$(pcount)" = 0 ] && [ "$B1" = "$B2" ]; then ok systems-on-second-run; else no systems-on-second-run "pushes=$(pcount)"; fi
-cp "$R/state.json" /tmp/arw-state-four.json
+cp "$R/state.json" "$SNAP/four.json"
 # a watchOS release and an iPadOS beta appear: one push per record, nothing for the other systems
 drop_seen 'watchOS|stable|24S132' 'iPadOS|dev|24C5049f' 'iPadOS|public|24C5049f'
 runw
@@ -416,7 +442,7 @@ cleanup
 
 # ---------- 17. a system switched off, and on again ----------
 newroot
-cp /tmp/arw-state-four.json "$R/state.json"
+cp "$SNAP/four.json" "$R/state.json"
 echo '{"systems":{"iOS":true,"iPadOS":true,"macOS":true,"watchOS":false,"tvOS":true,"visionOS":true,"audioOS":true}}' > "$R/settings.json"
 drop_seen 'watchOS|stable|24S132'          # a watchOS build that would be new
 runw; RC=$?
@@ -443,7 +469,7 @@ cleanup
 
 # ---------- 18. every system switched off ----------
 newroot
-cp /tmp/arw-state-four.json "$R/state.json"
+cp "$SNAP/four.json" "$R/state.json"
 echo '{"systems":{"iOS":false,"iPadOS":false,"macOS":false,"watchOS":false,"tvOS":false,"visionOS":false,"audioOS":false}}' > "$R/settings.json"
 runw; RC=$?
 if [ $RC -eq 0 ] && grep -q 'CHECK COMPLETE sources=0 errors=0 new=0' "$T/out" && [ "$(pcount)" = 0 ]; then ok all-systems-off; else no all-systems-off "rc=$RC"; cat "$T/out" "$T/err" | tail -3; fi
@@ -451,7 +477,7 @@ cleanup
 
 # ---------- 19. Bark links: several targets, one failing, all failing ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 echo '{"bark_urls":["https://api.day.app/key-aaaaaaaa1/","https://bark.example.net/key-bbbbbbbb2/标题/内容","key-aaaaaaaa1"]}' > "$R/config.json"
 drop_seen 'iOS|stable|24B156'
 runw
@@ -471,11 +497,13 @@ if [ $RC -eq 0 ] && [ "$(pcount)" = 1 ] && grep -q 'key-good-00002' "$T/pushes.l
 runw --test-push; RC=$?
 if [ $RC -eq 1 ] && grep -q '^BARK TEST ACCEPTED 1/2$' "$T/out" && grep -q '^BARK TEST FAILED: 地址 1：' "$T/out" && ! grep -q 'key-' "$T/out"; then ok bark-test-push-partial; else no bark-test-push-partial "rc=$RC"; cat "$T/out"; fi
 echo '{"bark_urls":["https://api.day.app/key-fail-00001","https://api.day.app/key-fail-00002"]}' > "$R/config.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 rm -f "$T/pushes.log"; drop_seen 'iOS|stable|24B156'
 runw; RC=$?
 PF=$(grep -c 'PUSH-FAIL' "$R/history.log")
 if [ $RC -eq 1 ] && [ "$(pcount)" = 0 ] && [ "$PF" = 1 ] && ! state_has 'iOS|stable|24B156' >/dev/null 2>&1; then
   echo '{"bark_urls":["https://api.day.app/key-good-00003"]}' > "$R/config.json"
+  advance
   runw
   if [ "$(pcount)" = 1 ] && state_has 'iOS|stable|24B156' >/dev/null; then ok bark-all-fail-then-retry; else no bark-all-fail-then-retry "retry pushes=$(pcount)"; fi
 else no bark-all-fail-then-retry "rc=$RC pushes=$(pcount) pushfail=$PF"; fi
@@ -489,7 +517,7 @@ cleanup
 
 # ---------- 19b. per-key system subscriptions ----------
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 # 主力机 receives everything, 备用机 only macOS
 cat > "$R/config.json" <<'EOF'
 {"bark_keys":[{"url":"https://api.day.app/key-good-allday","name":"主力机"},{"url":"https://api.day.app/key-good-mac001","name":"备用机","systems":{"iOS":false,"iPadOS":false,"watchOS":false,"tvOS":false,"visionOS":false,"audioOS":false}}]}
@@ -506,26 +534,144 @@ assert len(ios)==1 and ios[0]['target']=='https://api.day.app/key-good-allday',i
 assert sorted(p['target'] for p in mac)==['https://api.day.app/key-good-allday','https://api.day.app/key-good-mac001'],mac
 print('ok')
 PY
-if [ $RC -eq 0 ] && [ $? -eq 0 ] && [ "$(pcount)" = 3 ]; then ok per-key-subscriptions; else no per-key-subscriptions "rc=$RC pushes=$(pcount)"; cat "$T/pushes.log" 2>/dev/null; fi
+SUBSCRIPTIONS=$?
+if [ $RC -eq 0 ] && [ "$SUBSCRIPTIONS" -eq 0 ] && [ "$(pcount)" = 3 ]; then ok per-key-subscriptions; else no per-key-subscriptions "rc=$RC pushes=$(pcount)"; cat "$T/pushes.log" 2>/dev/null; fi
 # every key opts out of iOS: the iOS push goes nowhere, quietly, and is still recorded
 cat > "$R/config.json" <<'EOF'
 {"bark_keys":[{"url":"https://api.day.app/key-good-noios1","name":"不收iOS","systems":{"iOS":false}}]}
 EOF
 rm -f "$T/pushes.log"
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 drop_seen 'iOS|stable|24B156'
+N0=$(grep -c ' NOTIFY ' "$R/history.log")
 runw; RC=$?
-N1=$(grep -c 'NOTIFY' "$R/history.log")
-if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && state_has 'iOS|stable|24B156' >/dev/null && [ "$N1" -ge 1 ]; then ok per-key-no-eligible-quiet; else no per-key-no-eligible-quiet "rc=$RC pushes=$(pcount)"; tail -3 "$R/history.log"; fi
+N1=$(grep -c ' NOTIFY ' "$R/history.log")
+if [ $RC -eq 0 ] && [ "$(pcount)" = 0 ] && state_has 'iOS|stable|24B156' >/dev/null && [ "$N1" = "$N0" ] && grep -q ' new=0 ' "$T/out"; then ok per-key-no-eligible-quiet; else no per-key-no-eligible-quiet "rc=$RC pushes=$(pcount)"; tail -3 "$R/history.log"; fi
 # the failure message uses the note name instead of the position
 cat > "$R/config.json" <<'EOF'
 {"bark_keys":[{"url":"https://api.day.app/key-fail-00001","name":"坏掉的手机"},{"url":"https://api.day.app/key-good-00002"}]}
 EOF
 rm -f "$T/pushes.log"
-cp /tmp/arw-state-quiet.json "$R/state.json"
+cp "$SNAP/quiet.json" "$R/state.json"
 drop_seen 'macOS|stable|26B131'
 runw
 if grep -q 'PUSH-PARTIAL macOS 27.2.1 (26B131) | 1/2 个地址收到：坏掉的手机' "$R/history.log" && ! grep -q 'key-' "$R/history.log"; then ok per-key-failure-named; else no per-key-failure-named; grep 'PUSH-PARTIAL' "$R/history.log" | tail -1; fi
+cleanup
+
+# A temporary failure should not cost the other devices another push. Reordering
+# the keys, changing a note or removing the build doesn't change the destination.
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"
+echo '{"bark_urls":["fixture-first","fixture-second"]}' > "$R/config.json"
+echo '{"Assets":[{"Build":"24D5048a","OSVersion":"27.4"}]}' > "$T/offer"
+mkfix "$T/fx" "iOS-public-27=$T/offer"; FIX="$T/fx"
+touch "$T/push-fail-fixture-second"
+runw; P1=$(pcount)
+echo '{"Assets":[]}' > "$T/offer"
+echo '{"bark_keys":[{"url":"fixture-second","name":"renamed"},{"url":"fixture-other"},{"url":"fixture-first"}]}' > "$R/config.json"
+advance; runw; P2=$(pcount)
+rm "$T/push-fail-fixture-second"
+advance; runw
+if [ "$P1/$P2/$(pcount)" = 1/1/1 ] && grep -q '"pending"' "$R/state.json" && ! grep -q 'fixture-' "$R/state.json" "$R/history.log" "$T/status.json"; then
+  ok partial-retry-backoff
+else no partial-retry-backoff; fi
+advance; runw; advance 600; runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 2 ] && [ "$(grep -c '24D5048a' "$T/pushes.log")" = 2 ] \
+   && [ "$(grep -c 'fixture-first' "$T/pushes.log")" = 1 ] && [ "$(grep -c 'fixture-second' "$T/pushes.log")" = 1 ] \
+   && [ "$(grep -c ' NOTIFY ' "$R/history.log")" = 1 ] && grep -q ' PUSH-RETRY ' "$R/history.log" && ! grep -q '"pending"' "$R/state.json"; then
+  ok partial-retry-only-missing-device
+else no partial-retry-only-missing-device; fi
+cleanup
+
+# Cancelling a subscription or replacing a failed address cancels that partial delivery.
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"; drop_seen 'iOS|stable|24B156'
+echo '{"bark_urls":["fixture-first","fixture-second","fixture-third"]}' > "$R/config.json"
+touch "$T/push-fail-fixture-second" "$T/push-fail-fixture-third"; runw
+rm "$T/push-fail-fixture-second" "$T/push-fail-fixture-third"
+echo '{"bark_keys":[{"url":"fixture-first"},{"url":"fixture-second","systems":{"iOS":false}},{"url":"fixture-other"}]}' > "$R/config.json"
+advance; runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 1 ] && grep -q 'fixture-first' "$T/pushes.log" && ! grep -q '"pending"' "$R/state.json"; then
+  ok partial-retry-honours-edits
+else no partial-retry-honours-edits; fi
+cleanup
+
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"; drop_seen 'iOS|stable|24B156'
+touch "$T/push-fail"; runw
+rm "$T/push-fail"; advance 604801; runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 0 ] && ! grep -q '"pending"' "$R/state.json" && state_has 'iOS|stable|24B156' >/dev/null; then
+  ok expired-build-not-retried
+else no expired-build-not-retried; fi
+cleanup
+
+# Each device receives a single alert and recovery, even when a different key fails each time.
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"
+echo '{"bark_urls":["fixture-first","fixture-second"]}' > "$R/config.json"
+mkfix "$T/down" "iOS-public-27=MISSING"; FIX="$T/down"
+runw; advance 1801; touch "$T/push-fail-fixture-first"; runw; P1=$(pcount)
+rm "$T/push-fail-fixture-first"; advance; runw; P2=$(pcount)
+FIX=$LIVE; touch "$T/push-fail-fixture-second"; runw; P3=$(pcount)
+rm "$T/push-fail-fixture-second"; advance; runw; advance 300; runw
+if [ "$P1/$P2/$P3/$(pcount)" = 1/2/3/4 ] && ! grep -q 'fixture-' "$T/health.json" && python3 - "$T/pushes.log" <<'PY'
+import json,sys
+events=[json.loads(line) for line in open(sys.argv[1])]
+assert len({(e['title'],e['target']) for e in events})==4
+assert all('iOS-public-27' in e['body'] for e in events)
+PY
+then ok partial-source-alerts; else no partial-source-alerts; fi
+cleanup
+
+# A release on the other half of a paired train must be known before classifying an RC.
+newroot; allsystems; runw
+echo '{"Assets":[{"Build":"24D101","OSVersion":"27.4"}]}' > "$T/stable"
+mkfix "$T/fx" "iOS-developer-27=$T/stable" "iPadOS-release=$T/stable"; FIX="$T/fx"
+runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 1 ] && grep -q 'iPadOS 27.4 (24D101)' "$T/pushes.log" \
+   && ! grep -q 'iOS|dev|24D101' "$R/state.json"; then ok paired-release-before-rc; else no paired-release-before-rc; fi
+cleanup
+
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"
+echo '<rss><item><title>iOS 27.4 beta (24D5001a)</title></item><item><title>iOS 27.4 beta v2 (24D5001a)</title></item></rss>' > "$T/feed"
+mkfix "$T/fx" "apple-releases=$T/feed"; FIX="$T/fx"
+runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 1 ] && grep -q '24D5001a' "$T/pushes.log"; then ok same-feed-dedup; else no same-feed-dedup; fi
+cleanup
+
+# One summary per interested key, counting and showing only its subscribed systems.
+newroot
+cp "$SNAP/quiet.json" "$R/state.json"
+echo '{"bark_keys":[{"url":"fixture-ios","systems":{"macOS":false}},{"url":"fixture-mac","systems":{"iOS":false}},{"url":"fixture-none","systems":{"iOS":false,"macOS":false}}]}' > "$R/config.json"
+python3 - "$T/feed" <<'PY'
+import sys
+with open(sys.argv[1], 'w') as f:
+    print('<rss>', file=f)
+    for i in range(21):
+        print(f'<item><title>iOS 27.4 beta {i} (24D51{i:02}a)</title></item>', file=f)
+    print('<item><title>macOS 27.4 (26D107)</title></item></rss>', file=f)
+PY
+mkfix "$T/fx" "apple-releases=$T/feed"; FIX="$T/fx"
+runw; runw
+if [ "$RC" = 0 ] && [ "$(pcount)" = 2 ] && python3 - "$T/pushes.log" <<'PY'
+import json,sys
+ps = [json.loads(line) for line in open(sys.argv[1])]
+by_key = {p['target'].split('/')[-1]:p['body'] for p in ps}
+assert set(by_key) == {'fixture-ios','fixture-mac'}
+assert ' 21 ' in by_key['fixture-ios'] and 'iOS' in by_key['fixture-ios'] and 'macOS' not in by_key['fixture-ios']
+assert ' 1 ' in by_key['fixture-mac'] and 'macOS' in by_key['fixture-mac'] and 'iOS' not in by_key['fixture-mac']
+PY
+then ok flood-subscriptions; else no flood-subscriptions; fi
+cp "$SNAP/quiet.json" "$R/state.json"; rm -f "$T/pushes.log"
+touch "$T/push-fail-fixture-mac"; runw; P1=$(pcount)
+rm "$T/push-fail-fixture-mac"
+echo '{"systems":{"iOS":false,"macOS":true,"iPadOS":false,"watchOS":false,"tvOS":false,"visionOS":false,"audioOS":false}}' > "$R/settings.json"
+advance; runw; advance; runw
+if [ "$P1/$(pcount)" = 1/2 ] && [ "$(grep -c '发布源变动' "$T/pushes.log")" = 2 ] \
+   && [ "$(grep -c 'fixture-mac' "$T/pushes.log")" = 1 ] && grep -q 'fixture-ios' "$T/pushes.log" && ! grep -q '"pending"' "$R/state.json"; then
+  ok flood-retry-filtered
+else no flood-retry-filtered; fi
 cleanup
 
 # ---------- 20. Apple republishes its feed with months of history ----------
@@ -554,7 +700,7 @@ mkfix "$T/fx-rebuilt" "apple-releases=$REBUILT"; FIX="$T/fx-rebuilt"
 NOWT=1777593600
 touch "$T/push-fail"; runw; RC=$?
 if [ $RC -ne 0 ] && [ "$(pcount)" = 0 ] && ! state_has 'iOS|stable|23F77' >/dev/null 2>&1; then ok feed-flood-summary-pending; else no feed-flood-summary-pending "rc=$RC pushes=$(pcount)"; fi
-rm -f "$T/push-fail"; runw; RC=$?
+rm -f "$T/push-fail"; advance; runw; RC=$?
 if [ $RC -eq 0 ] && [ "$(pcount)" = 1 ] && grep -q 'FLOOD apple-releases | 112 ' "$R/history.log" && [ "$(grep -c ' NOTIFY ' "$R/history.log")" = 0 ] \
    && state_has 'iOS|stable|23F77' 'iPadOS|dev|24C5049d' >/dev/null && python3 - "$T/pushes.log" <<'PY'
 import json,sys
@@ -570,10 +716,10 @@ cleanup
 
 # An entry of the last days is still announced; the same entry weeks later is recorded without a push.
 newroot
-cp /tmp/arw-state-quiet.json "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
+cp "$SNAP/quiet.json" "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
 NOWT=1794787200; runw     # six days after it was published
 A=$(pcount)
-cp /tmp/arw-state-quiet.json "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
+cp "$SNAP/quiet.json" "$R/state.json"; drop_seen 'iOS|stable|24B156' 'iOS|正式版|iOS 27.2.1 (24B156)'
 NOWT=1795478400; runw     # two weeks after
 if [ "$A" = 1 ] && [ "$(pcount)" = 1 ] && grep -q 'STALE apple-releases | 1 ' "$R/history.log" && state_has 'iOS|stable|24B156' >/dev/null; then ok feed-entry-age; else no feed-entry-age "recent=$A after=$(pcount)"; tail -2 "$R/history.log"; fi
 # every run leaves one line in the run log, kept in memory
@@ -619,9 +765,15 @@ rm -f "$MARK"; env -i PATH="$SHIM:/usr/bin:/bin" LUA_MARKER=$MARK APPLE_WATCH_RO
 if grep -q -- '--dry-run' "$MARK" 2>/dev/null; then ok gate-paused-manual-runs; else no gate-paused-manual-runs; fi
 rm -f "$PROOT/disabled" "$MARK"; env -i PATH="$SHIM:/usr/bin:/bin" FAKE_H=03 FAKE_M=17 LUA_MARKER=$MARK APPLE_WATCH_ROOT="$PROOT" HOME=/tmp /bin/sh "$SHIM/run.sh" --scheduled >/dev/null 2>&1
 if [ -f "$MARK" ]; then ok gate-resumed; else no gate-resumed; fi
+mkdir "$STMP/lock"
+if gate 03 17; then no gate-fresh-lock; else ok gate-fresh-lock; fi
+touch -t 202001010000 "$STMP/lock"
+if gate 03 17; then ok gate-orphan-lock; else no gate-orphan-lock; fi
+mkdir -p "$STMP/lock"; echo $$ > "$STMP/lock/pid"; touch -t 202001010000 "$STMP/lock"
+if gate 03 17; then no gate-live-lock; else ok gate-live-lock; fi
 rm -rf "$SHIM"
 
-# ---------- installer (files only: no cron, LuCI files under a scratch prefix) ----------
+# ---------- installer (mock crontab, LuCI files under a scratch prefix) ----------
 IROOT=$(mktemp -d); IPRE=$(mktemp -d); IBIN=$(mktemp -d)
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$LUA" > "$IBIN/lua"; chmod +x "$IBIN/lua"
 sed -e "s|^export PATH=.*|export PATH=\"$IBIN\":/usr/sbin:/usr/bin:/sbin:/bin|" "$PROJ/run.sh" > "$IBIN/run.sh"
@@ -632,17 +784,53 @@ if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE
    && grep -q '"keep"' "$IROOT/state.json" && grep -q 'No Bark link yet' "$IROOT/out" \
    && [ -f "$IPRE/usr/share/luci/menu.d/luci-app-apple-release-watch.json" ] && [ -f "$IPRE/usr/share/rpcd/acl.d/luci-app-apple-release-watch.json" ] \
    && [ -f "$IPRE/www/luci-static/resources/view/apple-release-watch.js" ]; then ok install-files; else no install-files; cat "$IROOT/out"; fi
+cat > "$IBIN/crontab" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -l) [ ! -e "$APPLE_WATCH_TMP/unreadable" ] || { echo 'Permission denied' >&2; exit 1; }
+      cat "$APPLE_WATCH_TMP/cron" ;;
+  -) [ ! -e "$APPLE_WATCH_TMP/unwritable" ] || exit 1
+     cat > "$APPLE_WATCH_TMP/next" && mv "$APPLE_WATCH_TMP/next" "$APPLE_WATCH_TMP/cron" ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$IBIN/crontab"
+install_cron(){
+  PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-luci >"$IROOT/out" 2>&1
+}
+if install_cron && grep -qF "$IROOT/run.sh --scheduled" "$IROOT/tmp/cron"; then ok install-first-cron; else no install-first-cron; fi
+echo '* * * * * other-job' > "$IROOT/tmp/cron"
+if install_cron && install_cron && grep -q 'other-job' "$IROOT/tmp/cron" && [ "$(grep -cF "$IROOT/run.sh --scheduled" "$IROOT/tmp/cron")" = 1 ]; then
+  ok install-preserve-cron
+else no install-preserve-cron; fi
+# Run the package hook too, stopping before any service changes.
+sed -e "s|^ROOT=.*|ROOT=\"$IROOT\"|" -e 's|/etc/init.d/cron |true |' -e '/^# On upgrade/,$d' "$PROJ/packaging/postinst" > "$ISRC/postinst"
+package_cron(){
+  PATH="$IBIN:$PATH" APPLE_WATCH_TMP="$IROOT/tmp" sh "$ISRC/postinst" >"$IROOT/out" 2>&1
+}
+rm "$IROOT/tmp/cron"
+if package_cron && package_cron && [ "$(grep -cF "$IROOT/run.sh --scheduled" "$IROOT/tmp/cron")" = 1 ]; then
+  ok package-first-cron
+else no package-first-cron; fi
+for failure in unreadable unwritable; do
+  echo '* * * * * other-job' > "$IROOT/tmp/cron"; touch "$IROOT/tmp/$failure"
+  if ! install_cron && ! package_cron && [ "$(cat "$IROOT/tmp/cron")" = '* * * * * other-job' ]; then
+    ok "install-cron-$failure"
+  else no "install-cron-$failure"; fi
+  rm "$IROOT/tmp/$failure"
+done
 # a new installation with a key: the first check records what is current and pushes nothing
 rm -f "$IROOT/state.json"
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key test-key-123456 >"$IROOT/out" 2>&1 \
    && grep -q '{"bark_urls":\["https://api.day.app/test-key-123456"\]}' "$IROOT/config.json" && [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$IROOT/config.json")" = 600 ] \
    && grep -q 'CHECK COMPLETE sources=40 errors=0 new=0 baseline=true' "$IROOT/out" && [ ! -f "$IROOT/tmp/pushes.log" ] && grep -q '"iOS|stable|24B156"' "$IROOT/state.json" && grep -q '"watchOS|stable|24S132"' "$IROOT/state.json"; then ok install-with-key-first-check-silent; else no install-with-key-first-check-silent; cat "$IROOT/out"; fi
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci --bark-key 'bad key;rm' >"$IROOT/out" 2>&1; then no install-rejects-bad-key; else ok install-rejects-bad-key; fi
+cp "$IROOT/state.json" "$IPRE/pre-upgrade.json"; touch "$IROOT/disabled"
 if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE_WATCH_TMP="$IROOT/tmp" APPLE_WATCH_FIXTURES="$LIVE" LUA_PATH="$LUA_PATH" sh "$ISRC/install.sh" --no-cron --no-luci \
      --bark-url https://api.day.app/key-one-000001 --bark-url http://bark.lan:8080/key-two-000002 --systems iOS,watchOS >"$IROOT/out" 2>&1 \
    && grep -q '{"bark_urls":\["https://api.day.app/key-one-000001","http://bark.lan:8080/key-two-000002"\]}' "$IROOT/config.json" \
    && grep -q '{"systems":{"iOS":true,"iPadOS":false,"macOS":false,"watchOS":true,"tvOS":false,"visionOS":false,"audioOS":false}}' "$IROOT/settings.json" \
-   && grep -q 'CHECK COMPLETE sources=16 ' "$IROOT/out"; then ok install-urls-and-systems; else no install-urls-and-systems; cat "$IROOT/out"; fi
+   && cmp -s "$IROOT/state.json" "$IPRE/pre-upgrade.json" && [ -f "$IROOT/disabled" ] && ! grep -q 'CHECK COMPLETE' "$IROOT/out"; then ok install-urls-and-systems; else no install-urls-and-systems; cat "$IROOT/out"; fi
 for bad in "--bark-url ftp://x/y" "--bark-url https://api.day.app/k\"x" "--systems iOS,harmonyOS"; do
   if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci $bad >"$IROOT/out" 2>&1; then no "install-rejects: $bad"; else ok "install-rejects: $bad"; fi
 done
@@ -667,7 +855,7 @@ for i in 1 2 3 4 5; do
   START=$(python3 -c 'import time;print(time.time())')
   env -u APPLE_WATCH_FIXTURES APPLE_WATCH_ROOT="$R" APPLE_WATCH_TMP="$T" LUA_PATH="$LUA_PATH" "$LUA" "$PROJ/watch.lua" --dry-run >"$T/out15.$i" 2>"$T/err15.$i"
   RC=$?
-  cp "$T/status.json" "$T/status15.$i.json" 2>/dev/null || true
+  cp "$T/dry-status.json" "$T/status15.$i.json" 2>/dev/null || true
   END=$(python3 -c 'import time;print(time.time())')
   ELAPSED=$(python3 -c "print(f'{$END-$START:.1f}')")
   ERRS=$(grep -o 'errors=[0-9]*' "$T/out15.$i" | tail -1)

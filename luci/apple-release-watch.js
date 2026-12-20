@@ -83,6 +83,7 @@ function enabledSystems(text) {
 
 const EVENTS = {
 	'NOTIFY': [ '新版本', 'new' ], 'ALSO': [ '其他源确认', 'info' ], 'PUSH-FAIL': [ '推送失败', 'bad' ],
+	'PUSH-RETRY': [ '补发成功', 'ok' ],
 	'PUSH-PARTIAL': [ '部分地址失败', 'warn' ], 'SOURCE-DOWN': [ '源失败', 'bad' ], 'SOURCE-UP': [ '源恢复', 'ok' ],
 	'ALERT': [ '告警', 'bad' ], 'MIGRATED': [ '升级', 'info' ], 'SYSTEM-ON': [ '开启系统', 'info' ], 'SYSTEM-OFF': [ '关闭系统', 'info' ],
 	'STALE': [ '旧条目未推送', 'info' ], 'FLOOD': [ '发布源变动', 'warn' ]
@@ -128,7 +129,8 @@ return view.extend({
 			  status ? '耗时 ' + (status.duration != null ? status.duration : '?') + ' 秒' + (status.retried ? '，重试 ' + status.retried.length + ' 个源' : '') : '安装后的第一次检查会建立基线，不推送' ],
 			[ '抓取源', status ? (sources.length - failed.length) + ' / ' + sources.length + ' 正常' : '—',
 			  failed.length ? '失败：' + failed.map(sourceLabel).join('、') : status ? '全部可用' : '' ],
-			[ 'Bark 推送', links.length ? tag('已配置 ' + links.length + ' 个密钥', 'ok') : tag('未配置', 'bad'), links.length ? '在下面查看和修改' : '填写 Bark 推送密钥后才会推送' ]
+			[ 'Bark 推送', links.length ? tag('已配置 ' + links.length + ' 个密钥', 'ok') : tag('未配置', 'bad'),
+			  status && status.pending ? tag(status.pending + ' 条版本通知待补发', 'warn') : links.length ? '在下面查看和修改' : '填写 Bark 推送密钥后才会推送' ]
 		];
 		return E('div', { 'id': 'arw-summary', 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px' },
 			cells.map(function(c) {
@@ -221,8 +223,8 @@ return view.extend({
 	historyTable: function(rows) {
 		const self = this;
 		const shown = rows.filter(function(r) {
-			if (self.filter === 'new') return r.type === 'NOTIFY' || r.type === 'ALSO';
-			if (self.filter === 'bad') return r.type === 'PUSH-FAIL' || r.type === 'PUSH-PARTIAL' || r.type === 'SOURCE-DOWN' || r.type === 'SOURCE-UP' || r.type === 'ALERT';
+			if (self.filter === 'new') return r.type === 'NOTIFY' || r.type === 'ALSO' || r.type === 'FLOOD';
+			if (self.filter === 'bad') return r.type === 'PUSH-FAIL' || r.type === 'PUSH-PARTIAL' || r.type === 'PUSH-RETRY' || r.type === 'SOURCE-DOWN' || r.type === 'SOURCE-UP' || r.type === 'ALERT';
 			return true;
 		}).slice(0, 200);
 		// fixed height with its own scrollbar so a long history does not stretch the page

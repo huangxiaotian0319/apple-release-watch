@@ -26,7 +26,7 @@ local DEVICE = {
 -- Systems that ship from the same train: a release of one is stable evidence for the other.
 local PAIR = {iOS='iPadOS',iPadOS='iOS',tvOS='audioOS',audioOS='tvOS'}
 local function read(p) local f=io.open(p,'rb'); if not f then return nil end; local s=f:read('*a'); f:close(); return s end
-local function write(p,s) local f=assert(io.open(p,'wb')); f:write(s); f:close() end
+local function write(p,s) local f=assert(io.open(p,'wb')); assert(f:write(s)); assert(f:close()) end
 local function decode(s) local ok,d=pcall(json.parse,s or ''); if ok and type(d)=='table' then return d end end
 local function load(p) return decode(read(p)) end
 local function save(p,d) write(p..'.new',json.stringify(d)); assert(os.rename(p..'.new',p)) end
@@ -112,7 +112,7 @@ local function pubtime(text)
 end
 local function rss_records(raw,enabled)
   assert(raw:find('<rss') and raw:find('</rss>'),'invalid RSS')
-  local records,stable,known,released={}, {},0,{}
+  local records,stable,known,released,index={}, {},0,{},{}
   for _,name in ipairs(SYSTEMS) do stable[name]={} end
   for item in raw:gmatch('<item[^>]*>(.-)</item>') do
     local title=xml(item:match('<title[^>]*>(.-)</title>'))
@@ -136,8 +136,14 @@ local function rss_records(raw,enabled)
       end
       if enabled[system] then
         local released=xml(item:match('<pubDate[^>]*>(.-)</pubDate>'))
-        records[#records+1]={id=system..'|'..idstable..'|'..build,system=system,channel=channel,title=title,build=build,
-          released=released,published=pubtime(released),url='https://developer.apple.com/news/releases/'}
+        local id=system..'|'..idstable..'|'..build
+        local published=pubtime(released)
+        local i=index[id] or #records+1
+        if not records[i] or (published and published>(records[i].published or 0)) then
+          index[id]=i
+          records[i]={id=id,system=system,channel=channel,title=title,build=build,
+            released=released,published=published,url='https://developer.apple.com/news/releases/'}
+        end
       end
       if idstable=='stable' then released[#released+1]={system=system,version=title:match('^%S+%s+([%d%.]+)')} end
     end
@@ -291,34 +297,72 @@ local function bark_targets(config)
   if #list==0 then add(config.bark_key) end
   return list
 end
--- Sends to every target. Succeeds when at least one accepted it; returns accepted, total and the
--- failures (by position, never the key).
--- system (when given) filters the targets: a key that opted out of this system is skipped.
--- With no eligible key the message goes nowhere on purpose and the call succeeds quietly.
-local function push(title,body,url,system)
-  local all=bark_targets(load(ROOT..'/config.json'))
-  if #all==0 then error('no Bark link configured',0) end
-  local targets={}
-  for _,t in ipairs(all) do
-    if system==nil or t.systems[system]~=false then targets[#targets+1]=t end
-  end
-  if #targets==0 then return 0,0,{} end
-  local accepted,failures=0,{}
-  for i,t in ipairs(targets) do
-    local ok,err=pcall(function()
-      if FIXTURES then
-        if read(TMP..'/push-fail') or t.key:find('fail',1,true) then error('fixture push failure') end
-        local f=assert(io.open(TMP..'/pushes.log','ab'))
-        f:write(json.stringify({title=title,body=body,url=url,target=t.base..'/'..t.key})..'\n'); f:close()
-        return
+local function summary_body(records)
+  return function(systems)
+    local n,titles=0,{}
+    for _,r in ipairs(records) do
+      if systems[r.system]~=false then
+        n=n+1
+        if n<=5 then titles[n]=r.title end
       end
-      local response=decode(http(t.base..'/push',{device_key=t.key,title=title,body=body,group='Apple 系统更新',url=url,isArchive='1'},true))
-      assert(response and tonumber(response.code)==200,'Bark rejected push')
-    end)
-    if ok then accepted=accepted+1 else failures[#failures+1]=(t.name~='' and t.name or ('地址 '..i))..'：'..tostring(err):gsub('^.-:%d+: ','') end
+    end
+    if n>0 then
+      return 'Apple 的发布源一次列出了 '..n..' 个没有记录过的版本，通常是 Apple 重建了发布源。为避免刷屏没有逐条推送，已全部记录。最新的几条：\n'..table.concat(titles,'\n')
+    end
   end
-  if accepted==0 then error(table.concat(failures,'；'),0) end
-  return accepted,#targets,failures
+end
+-- Cache one snapshot per run. A key can move or be renamed, so identify it by its
+-- normalized link, without copying the link into state, logs or a command line.
+local destinations
+local function targets()
+  if destinations then return destinations end
+  local list=bark_targets(load(ROOT..'/config.json'))
+  for _,t in ipairs(list) do
+    local path=TMP..'/target-id'
+    local pipe=assert(io.popen('sha256sum > '..quote(path),'w'))
+    assert(pipe:write(t.base,'/',t.key)); pipe:close()
+    t.id=(read(path) or ''):match('^(%x+)')
+    os.remove(path)
+    assert(t.id and #t.id==64,'cannot identify Bark target')
+  end
+  destinations=list
+  return list
+end
+local function send_target(t,title,body,url)
+  if FIXTURES then
+    if read(TMP..'/push-fail') or read(TMP..'/push-fail-'..t.key) or t.key:find('fail',1,true) then error('fixture push failure') end
+    local f=assert(io.open(TMP..'/pushes.log','ab'))
+    f:write(json.stringify({title=title,body=body,url=url,target=t.base..'/'..t.key})..'\n'); f:close()
+    return
+  end
+  local response=decode(http(t.base..'/push',{device_key=t.key,title=title,body=body,group='Apple 系统更新',url=url,isArchive='1'},true))
+  assert(response and tonumber(response.code)==200,'Bark rejected push')
+end
+local function push(title,body,url,system,only)
+  local all=targets()
+  if #all==0 and not only then error('no Bark link configured',0) end
+  local accepted,total,failures,missing=0,0,{},{}
+  for i,t in ipairs(all) do
+    if (not only or only[t.id]) and (not system or t.systems[system]~=false) then
+      local text=body
+      if type(body)=='function' then text=body(t.systems) end
+      if text then
+        total=total+1
+        local ok,err=pcall(send_target,t,title,text,url)
+        if ok then accepted=accepted+1
+        else
+          missing[t.id]=true
+          failures[#failures+1]=(t.name~='' and t.name or ('地址 '..i))..'：'..tostring(err):gsub('^.-:%d+: ','')
+        end
+      end
+    end
+  end
+  if total>0 and accepted==0 then error(table.concat(failures,'；'),0) end
+  return accepted,total,failures,missing
+end
+local function backoff(job)
+  job.delay=math.min(3600,(job.delay or 30)*2)
+  job.due=NOW+job.delay
 end
 local function selftest()
   assert(b64('eyJvayI6dHJ1ZX0')=='{"ok":true}')
@@ -435,9 +479,9 @@ if not FIXTURES and os.time()-lastrefresh>86400 then
   if ok then
     audiences=result
     if not DRY and json.stringify(audiences)~=json.stringify(load(ROOT..'/audiences.json')) then save(ROOT..'/audiences.json',audiences) end
-    write(TMP..'/audiences-refresh',tostring(os.time()))
+    if not DRY then write(TMP..'/audiences-refresh',tostring(os.time())) end
   else
-    write(TMP..'/audiences-refresh',tostring(os.time()-82800)) -- retry in ~1 h, not every run
+    if not DRY then write(TMP..'/audiences-refresh',tostring(os.time()-82800)) end -- retry in ~1 h
     log('Audience registry refresh failed; using saved registry')
   end
 end
@@ -477,7 +521,6 @@ local function add_ota(id,system,kind,audience)
     body={ClientVersion=2,AssetType=d.asset,AssetAudience=audience,ProductType=d.product,HWModelStr=d.board,
       ProductVersion=d.version,Build=d.build,BuildVersion=d.build}}
 end
--- Per system: release channels first, so that the beta channels can tell an RC from a released build.
 for _,system in ipairs(SYSTEMS) do
   local d=DEVICE[system]
   local aud=audiences[d.aud]
@@ -548,28 +591,117 @@ for attempt=1,2 do
   for id,res in pairs(fetch_all(retry)) do results[id]=res end
 end
 local health=load(TMP..'/health.json') or {}
-health.down=health.down or {}; health.pushfail=health.pushfail or {}
+health.down=health.down or {}; health.recovered=health.recovered or {}
+health.pushfail=nil  -- older versions only kept a boolean; pending builds now live in state.json
 do
   local active={}
   for _,s in ipairs(sources) do active[s.id]=true end
   for id in pairs(health.down) do if not active[id] then health.down[id]=nil end end
+  for id in pairs(health.recovered) do if not active[id] then health.recovered[id]=nil end end
 end
 local function health_down(id,err)
+  health.recovered[id]=nil
   err=(err or 'unknown'):gsub(ROOT,'[root]')
   local d=health.down[id]
-  if not d then health.down[id]={since=os.time(),error=err,alerted=false}; hist('SOURCE-DOWN '..id..' | '..err)
+  if not d then health.down[id]={since=NOW,error=err,alerted=false}; hist('SOURCE-DOWN '..id..' | '..err)
   else d.error=err end
 end
-local recovered={}
 local function health_up(id)
   local d=health.down[id]
   if not d then return end
   health.down[id]=nil
-  hist('SOURCE-UP '..id..' | down '..math.max(0,math.floor((os.time()-d.since)/60))..' min')
-  if d.alerted then recovered[#recovered+1]=id end
+  hist('SOURCE-UP '..id..' | down '..math.max(0,math.floor((NOW-d.since)/60))..' min')
+  if d.delivered then
+    if next(d.delivered) then health.recovered[id]={targets=d.delivered} end
+  elseif d.alerted then health.recovered[id]={} end  -- a pre-upgrade alert
 end
 local status={checked_at=os.date('%Y-%m-%d %H:%M:%S'),sources={},new=0,errors=0,systems=enabled}
 if #retried_ids>0 then status.retried=retried_ids end
+-- Queue the notification, not individual pushes. A withdrawn build is still
+-- retryable and a summary stays one summary even when only one entry remains.
+local pending,retry,attempted=state.pending or {},{},{}
+for key,job in pairs(pending) do
+  local keep={}
+  for _,r in ipairs(job.records) do
+    if enabled[r.system] then
+      if NOW-job.at>MAX_AGE or (r.published and NOW-r.published>MAX_AGE) then
+        state.seen[r.id]=true
+      else
+        attempted[r.id]=true
+        keep[#keep+1]=r
+      end
+    end
+  end
+  if #keep==0 then pending[key]=nil
+  else
+    job.records=keep
+    if NOW>=job.due then retry[key]=job end
+  end
+end
+local function deliver(key,job)
+  local source,list=job.source,job.records
+  local r=list[1]
+  local label=job.summary and '发布源变动' or r.title
+  if DRY then
+    if job.summary then print('WOULD SUMMARIZE: '..#list..' feed entries in one push')
+    else print('WOULD NOTIFY: '..r.channel..' | '..r.title..' | '..source) end
+    return 0
+  end
+  local title,body,system
+  if job.summary then
+    title,body='Apple 更新监控 · 发布源变动',summary_body(list)
+  else
+    title,system='Apple 系统更新 · '..r.channel,r.system
+    body=r.title..'\n渠道：'..r.channel..'\n构建号：'..r.build..'\n发现时间：'..os.date('%Y-%m-%d %H:%M:%S',job.at)..' 北京时间\n来源：'..source
+  end
+  local sent,accepted,total,failures,missing=pcall(push,title,body,r.url,system,job.targets)
+  if not sent then
+    if not job.due then hist('PUSH-FAIL '..source..' | '..label) end
+    status.errors=status.errors+1
+    log('Push failed: '..label..' (will retry)')
+    backoff(job)
+    pending[key]=job
+    state.pending=pending
+    return 0
+  end
+  local partial_retry=job.targets~=nil
+  if accepted<total then
+    hist('PUSH-PARTIAL '..label..' | '..accepted..'/'..total..' 个地址收到：'..table.concat(failures,'；'))
+    job.targets=missing
+    backoff(job)
+    pending[key]=job
+    state.pending=pending
+  else
+    pending[key]=nil
+    if not next(pending) then state.pending=nil end
+  end
+  for _,item in ipairs(list) do state.seen[item.id]=true end
+  if accepted==0 then return 0 end  -- no subscribers: remember silently
+  local delivered=0
+  if partial_retry then
+    hist('PUSH-RETRY '..label..' | 补发成功 '..accepted..' 个地址')
+  elseif job.summary then
+    hist('FLOOD '..source..' | '..#list..' new entries in one run announced as one summary')
+  else
+    state.first[r.id]={at=job.at,by=source}
+    status.new=status.new+1; delivered=1
+    hist('NOTIFY '..source..' | '..r.channel..' | '..r.title)
+    log('Notified: '..r.title)
+  end
+  save(statepath,state)
+  return delivered
+end
+local function announce(source,list)
+  for _,r in ipairs(list) do attempted[r.id]=true end
+  if source=='apple-releases' and #list>MAX_BURST then
+    return deliver(list[1].id,{source=source,at=NOW,records=list,summary=true})
+  end
+  local delivered=0
+  for _,r in ipairs(list) do
+    delivered=delivered+deliver(r.id,{source=source,at=NOW,records={r}})
+  end
+  return delivered
+end
 local function source_failed(source,err)
   err=(err or 'unknown'):gsub(ROOT,'[root]')
   status.errors=status.errors+1
@@ -605,7 +737,7 @@ local function process(source)
   -- A silent baseline is complete only once every build of the source could be classified.
   local deferred=source.kind~='rss' and rs or 0
   if deferred==0 then state.baseline_wait[source.id]=nil end
-  local list,delivered={},0
+  local list={}
   for _,r in ipairs(records) do
     if whole or quiet[r.system] then
       state.seen[r.id]=true
@@ -614,9 +746,9 @@ local function process(source)
       local f=state.first[r.id]
       if f and f.by and f.by~=source.id and not f[source.id] then
         f[source.id]=true
-        hist('ALSO '..source.id..' | '..r.title..' | +'..math.max(0,math.floor((os.time()-(f.at or os.time()))/60))..' min after '..f.by)
+        hist('ALSO '..source.id..' | '..r.title..' | +'..math.max(0,math.floor((NOW-(f.at or NOW))/60))..' min after '..f.by)
       end
-    else
+    elseif not attempted[r.id] then
       list[#list+1]=r
     end
   end
@@ -632,86 +764,84 @@ local function process(source)
     end
     if stale>0 then hist('STALE '..source.id..' | '..stale..' entries published more than '..(MAX_AGE/86400)..' days ago recorded without a push') end
     list=recent
-    if #list>MAX_BURST then
-      local body='Apple 的发布源一次列出了 '..#list..' 个没有记录过的版本，通常是 Apple 重建了发布源。为避免刷屏没有逐条推送，已全部记录。最新的几条：'
-      for i=1,math.min(5,#list) do body=body..'\n'..list[i].title end
-      if DRY then print('WOULD SUMMARIZE: '..#list..' feed entries in one push')
-      elseif pcall(push,'Apple 更新监控 · 发布源变动',body,'https://developer.apple.com/news/releases/') then
-        hist('FLOOD '..source.id..' | '..#list..' new entries in one run announced as one summary')
-      else
-        -- nothing is recorded: the summary is tried again on the next run
-        status.errors=status.errors+1
-        log('Push failed: feed summary (will retry)')
-        list={}
-      end
-      for _,r in ipairs(list) do state.seen[r.id]=true end
-      list={}
-    end
   end
-  for _,r in ipairs(list) do
-    local body=r.title..'\n渠道：'..r.channel..'\n构建号：'..r.build..'\n发现时间：'..os.date('%Y-%m-%d %H:%M:%S')..' 北京时间\n来源：'..source.id
-    if DRY then
-      print('WOULD NOTIFY: '..r.channel..' | '..r.title..' | '..source.id)
-      state.seen[r.id]=true
-    else
-      local sent,accepted,total,failures=pcall(push,'Apple 系统更新 · '..r.channel,body,r.url,r.system)
-      if sent then
-        state.seen[r.id]=true
-        state.first[r.id]={at=os.time(),by=source.id}
-        status.new=status.new+1; delivered=delivered+1
-        hist('NOTIFY '..source.id..' | '..r.channel..' | '..r.title)
-        if accepted<total then hist('PUSH-PARTIAL '..r.title..' | '..accepted..'/'..total..' 个地址收到：'..table.concat(failures,'；')) end
-        health.pushfail[r.id]=nil
-        save(statepath,state)
-        log('Notified: '..r.title)
-      else
-        status.errors=status.errors+1
-        if not health.pushfail[r.id] then
-          health.pushfail[r.id]=true
-          hist('PUSH-FAIL '..source.id..' | '..r.title)
-        end
-        log('Push failed: '..r.title..' (will retry)')
-      end
-    end
-  end
+  local delivered=announce(source.id,list)
   local latest={}; for _,r in ipairs(records) do latest[#latest+1]=r.title end
   status.sources[source.id]={ok=true,records=#records,notified=delivered,available=latest,system=source.system}
   if stale>0 then status.sources[source.id].stale=stale end
   state.sources[source.id]=true
 end
-for _,source in ipairs(sources) do process(source) end
--- alerts: recovered sources get one push; sources down >= 30 min get one push
-if not DRY then
-  if #recovered>0 then
-    table.sort(recovered)
-    if pcall(push,'Apple 更新监控 · 已恢复','以下源已恢复：'..table.concat(recovered,' '),'https://developer.apple.com/news/releases/') then
-      hist('ALERT recovered '..table.concat(recovered,','))
+-- Classify beta builds only after seeing releases on both halves of a paired train.
+for _,s in ipairs(sources) do if s.kind=='rss' or s.kind=='release' then process(s) end end
+for _,s in ipairs(sources) do if s.kind=='developer' or s.kind=='public' then process(s) end end
+for key,job in pairs(retry) do
+  local n=deliver(key,job)
+  local src=status.sources[job.source]
+  if src and src.ok then src.notified=src.notified+n end
+end
+if not next(pending) then state.pending=nil end
+status.pending=0
+for _ in pairs(pending) do status.pending=status.pending+1 end
+-- Batch by recipient: a recovery only goes to devices that received the outage.
+local function alerts(up)
+  local events=up and health.recovered or health.down
+  local due={}
+  for id,d in pairs(events) do
+    if d==true then d={}; events[id]=d end
+    if (up or (not d.alerted and NOW-d.since>=1800)) and NOW>=(d.due or 0) then
+      due[#due+1]=id
     end
   end
-  local downlist={}
-  for id,d in pairs(health.down) do
-    if not d.alerted and os.time()-d.since>=1800 then downlist[#downlist+1]={id=id,error=d.error} end
+  if #due==0 then return end
+  table.sort(due)
+  local all=targets()
+  if #all==0 then status.errors=status.errors+1; return end
+  local missing={}
+  for _,t in ipairs(all) do
+    local ids,lines={},{}
+    for _,id in ipairs(due) do
+      local d,system=events[id],status.sources[id].system
+      if (not d.targets or d.targets[t.id]) and (not system or t.systems[system]~=false) then
+        ids[#ids+1]=id
+        lines[#lines+1]=up and id or id..'：'..d.error
+      end
+    end
+    if #ids>0 then
+      local title=up and 'Apple 更新监控 · 已恢复' or 'Apple 更新监控 · 抓取异常'
+      local body=(up and '以下源已恢复：' or '以下源已连续失败超过 30 分钟：\n')..table.concat(lines,up and ' ' or '\n')
+      local ok=pcall(send_target,t,title,body,'https://developer.apple.com/news/releases/')
+      if ok then hist('ALERT '..(up and 'recovered ' or 'down ')..table.concat(ids,','))
+      else status.errors=status.errors+1 end
+      for _,id in ipairs(ids) do
+        if not ok then
+          missing[id]=missing[id] or {}
+          missing[id][t.id]=true
+        elseif not up then
+          local d=events[id]
+          d.delivered=d.delivered or {}
+          d.delivered[t.id]=true
+        end
+      end
+    end
   end
-  table.sort(downlist,function(a,b) return a.id<b.id end)
-  if #downlist>0 then
-    local body='以下源已连续失败超过 30 分钟：'
-    local ids={}
-    for _,d in ipairs(downlist) do body=body..'\n'..d.id..'：'..d.error; ids[#ids+1]=d.id end
-    if pcall(push,'Apple 更新监控 · 抓取异常',body,'https://developer.apple.com/news/releases/') then
-      for _,d in ipairs(downlist) do health.down[d.id].alerted=true end
-      hist('ALERT down '..table.concat(ids,','))
-    else status.errors=status.errors+1 end
+  for _,id in ipairs(due) do
+    local d=events[id]
+    d.targets=missing[id]
+    if d.targets then backoff(d)
+    elseif up then events[id]=nil
+    else d.alerted=true; d.delivered=d.delivered or {} end
   end
 end
+if not DRY then alerts(true); alerts(false) end
 -- drop first entries older than 30 days
-local cutoff=os.time()-30*86400
+local cutoff=NOW-30*86400
 for id,f in pairs(state.first) do if type(f)=='table' and f.at and f.at<cutoff then state.first[id]=nil end end
 state.initialized=true
 if not DRY and before~=json.stringify(state) then save(statepath,state) end
 if not DRY then save(TMP..'/health.json',health) end
 status.duration=os.time()-t0
 status.finished_at=os.date('%Y-%m-%d %H:%M:%S')
-save(TMP..'/status.json',status)
+save(TMP..(DRY and '/dry-status.json' or '/status.json'),status)
 -- One line per run, in memory: shows afterwards whether the watcher was checking at a given time and what failed.
 if not DRY then
   pcall(function()
