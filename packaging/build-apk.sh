@@ -1,13 +1,12 @@
 #!/bin/sh
-# Build apple-release-watch-<version>-r0.apk for OpenWrt/iStoreOS versions that use apk v3.
+# Build apple-release-watch-<version>.apk for OpenWrt/iStoreOS versions that use apk v3.
 # Needs apk-tools 3 with the mkpkg applet (alpine:edge, or an OpenWrt snapshot build host).
 # Usage: sh packaging/build-apk.sh [version] — run from the repository root; lands in dist/.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=${1:-$(sed -n 's/^## \([0-9][0-9.]*\).*/\1/p' CHANGELOG.md | head -1)}
-[ -n "$VERSION" ] || { echo "no version found" >&2; exit 1; }
+VERSION=$(sh packaging/version.sh "${1:-}")
 apk mkpkg --help 2>&1 | grep -q 'Usage: apk mkpkg' || { echo "apk mkpkg is required (apk-tools 3)" >&2; exit 1; }
-OUT=dist/apple-release-watch-${VERSION}-r0.apk
+OUT=dist/apple-release-watch-${VERSION}.apk
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK" "$WORK-scr"' EXIT
 mkdir -p "$WORK/root/apple-release-watch" \
@@ -24,7 +23,7 @@ cp packaging/prerm "$WORK-scr/pre-deinstall"
 mkdir -p dist
 apk mkpkg \
   --info "name:apple-release-watch" \
-  --info "version:${VERSION}-r0" \
+  --info "version:${VERSION}" \
   --info "description:Watches Apple's release sources for new iOS/iPadOS/macOS/watchOS/tvOS/visionOS/audioOS builds and pushes them to Bark, with per-key system subscriptions." \
   --info "arch:noarch" \
   --info "depends:lua luci-lib-jsonc curl" \
@@ -33,4 +32,6 @@ apk mkpkg \
   --script "pre-deinstall:$WORK-scr/pre-deinstall" \
   --files "$WORK" \
   --output "$OUT"
+apk verify --allow-untrusted "$OUT" >/dev/null
+apk adbdump --allow-untrusted "$OUT" | awk -v v="$VERSION" '/^  version:/ {ok=($2==v)} END {exit !ok}'
 echo "$OUT"

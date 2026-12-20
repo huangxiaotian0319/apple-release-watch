@@ -4,8 +4,7 @@
 # defaults to the newest heading in CHANGELOG.md. The package lands in dist/.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=${1:-$(sed -n 's/^## \([0-9][0-9.]*\).*/\1/p' CHANGELOG.md | head -1)}
-[ -n "$VERSION" ] || { echo "no version found" >&2; exit 1; }
+VERSION=$(sh packaging/version.sh "${1:-}")
 OUT=dist/apple-release-watch_${VERSION}_all.ipk
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
