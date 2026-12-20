@@ -43,8 +43,12 @@ function parseJSON(text) {
 // A pasted link may carry example text after the key; a bare key means the official server.
 function normalizeLink(value) {
 	const v = String(value || '').trim();
-	let m = /^(https?:\/\/[^\/\s]+)\/([A-Za-z0-9_-]{9,})(?:[\/?#].*)?$/.exec(v);
-	if (m) return m[1] + '/' + m[2];
+	const m = /^(https?:\/\/)([^\/?#\s]+)\/([A-Za-z0-9_-]{9,64})(?:[\/?#].*)?$/.exec(v);
+	if (m) {
+		const host = /^(?:[a-z0-9_][a-z0-9._-]*|\[[a-f0-9:.]+\])(?::(\d+))?$/i.exec(m[2]);
+		if (!host || (host[1] && (+host[1] < 1 || +host[1] > 65535))) return null;
+		return m[1] + m[2].toLowerCase() + '/' + m[3];
+	}
 	if (/^[A-Za-z0-9_-]{9,64}$/.test(v)) return 'https://api.day.app/' + v;
 	return null;
 }

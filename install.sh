@@ -39,8 +39,12 @@ command -v curl >/dev/null || die 'curl is not installed'
 command -v sha256sum >/dev/null || die 'sha256sum is not installed'
 lua -e 'require("luci.jsonc")' 2>/dev/null || die 'the Lua module luci.jsonc is missing (package luci-lib-jsonc)'
 curl --help all 2>/dev/null | grep -q -- '--parallel' || die 'curl is too old: --parallel is required (curl 7.66+)'
+if [ -n "$URLS" ]; then
+  printf '[%s]\n' "$URLS" | lua "$SRC/watch.lua" --check-bark-urls || die 'invalid Bark link or key'
+fi
 SETTINGS=
 if [ -n "$WATCH" ]; then
+  case "$WATCH" in ,*|*,|*,,*|*[!A-Za-z0-9,]*) die 'invalid list of systems';; esac
   for name in $(printf '%s' "$WATCH" | tr ',' ' '); do
     case "$name" in iOS|iPadOS|macOS|watchOS|tvOS|visionOS|audioOS) ;; *) die "unknown system $name";; esac
   done

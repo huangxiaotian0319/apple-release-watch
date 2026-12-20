@@ -272,6 +272,20 @@ if [ "$FAILED" = 1 ] && [ "$DRY_COUNT" = 0 ] && [ "$RETRIED" = 0 ] && [ "$(pcoun
    && grep -q '24D5048a' "$T/pushes.log" && state_has 'iOS|public|24D5048a' >/dev/null; then
   ok withdrawn-build-retry-once
 else no withdrawn-build-retry-once; fi
+# A failed delivery belongs to the original recipient, not to a replacement
+# in the same slot. A later, genuinely new build still goes to the new phone.
+echo '{"Assets":[{"Build":"24D5050a","OSVersion":"27.4"}]}' > "$T/offer"
+touch "$T/push-fail"; runw; FAILED=$?
+echo '{"Assets":[]}' > "$T/offer"
+echo '{"bark_urls":["fixture-replacement"]}' > "$R/config.json"
+rm "$T/push-fail"; advance; runw; AFTER=$(pcount)
+echo '{"Assets":[{"Build":"24D5051a","OSVersion":"27.4"}]}' > "$T/offer"
+advance; runw
+if [ "$FAILED/$AFTER/$RC/$(pcount)" = 1/1/0/2 ] && ! grep -q '24D5050a' "$T/pushes.log" \
+   && grep 'fixture-replacement' "$T/pushes.log" | grep -q '24D5051a' \
+   && ! grep -q '"pending"' "$R/state.json" && state_has 'iOS|public|24D5050a' 'iOS|public|24D5051a' >/dev/null; then
+  ok withdrawn-build-not-forwarded
+else no withdrawn-build-not-forwarded; fi
 cleanup
 
 # ---------- 10. beta pair ----------
@@ -496,20 +510,28 @@ if [ $RC -eq 0 ] && [ "$(pcount)" = 1 ] && grep -q 'key-good-00002' "$T/pushes.l
    && state_has 'iOS|stable|24B156' >/dev/null && ! grep -q 'key-' "$R/history.log" "$T/out"; then ok bark-one-target-fails; else no bark-one-target-fails "rc=$RC pushes=$(pcount)"; fi
 runw --test-push; RC=$?
 if [ $RC -eq 1 ] && grep -q '^BARK TEST ACCEPTED 1/2$' "$T/out" && grep -q '^BARK TEST FAILED: 地址 1：' "$T/out" && ! grep -q 'key-' "$T/out"; then ok bark-test-push-partial; else no bark-test-push-partial "rc=$RC"; cat "$T/out"; fi
-echo '{"bark_urls":["https://api.day.app/key-fail-00001","https://api.day.app/key-fail-00002"]}' > "$R/config.json"
+echo '{"bark_urls":["fixture-original-one","fixture-original-two"]}' > "$R/config.json"
 cp "$SNAP/quiet.json" "$R/state.json"
 rm -f "$T/pushes.log"; drop_seen 'iOS|stable|24B156'
-runw; RC=$?
+touch "$T/push-fail"; runw; RC=$?; rm "$T/push-fail"
 PF=$(grep -c 'PUSH-FAIL' "$R/history.log")
 if [ $RC -eq 1 ] && [ "$(pcount)" = 0 ] && [ "$PF" = 1 ] && ! state_has 'iOS|stable|24B156' >/dev/null 2>&1; then
-  echo '{"bark_urls":["https://api.day.app/key-good-00003"]}' > "$R/config.json"
+  echo '{"bark_urls":["fixture-original-two","fixture-new-device"]}' > "$R/config.json"
   advance
   runw
-  if [ "$(pcount)" = 1 ] && state_has 'iOS|stable|24B156' >/dev/null; then ok bark-all-fail-then-retry; else no bark-all-fail-then-retry "retry pushes=$(pcount)"; fi
+  if [ "$(pcount)" = 1 ] && grep -q 'fixture-original-two' "$T/pushes.log" && state_has 'iOS|stable|24B156' >/dev/null \
+     && ! grep -q 'fixture-' "$R/state.json" "$R/history.log" && grep -q ' new=1 ' "$T/out"; then
+    ok bark-all-fail-then-retry
+  else no bark-all-fail-then-retry "retry pushes=$(pcount)"; fi
 else no bark-all-fail-then-retry "rc=$RC pushes=$(pcount) pushfail=$PF"; fi
 echo '{}' > "$R/config.json"
 runw --test-push; RC=$?
 if [ $RC -eq 1 ] && grep -q 'BARK TEST FAILED: no Bark link configured' "$T/out"; then ok bark-not-configured; else no bark-not-configured "rc=$RC"; cat "$T/out" "$T/err"; fi
+echo '{"bark_urls":["https://api.day.app/fixture-key.bad","https://:9090/fixture-key","http://bark.lan:bad/fixture-key","http://bark.lan:65536/fixture-key"]}' > "$R/config.json"
+rm -f "$T/pushes.log"; runw --test-push
+if [ "$RC" = 1 ] && [ "$(pcount)" = 0 ] && grep -q 'no Bark link configured' "$T/out"; then
+  ok bark-invalid-links-not-truncated
+else no bark-invalid-links-not-truncated; fi
 echo '{"bark_key":"legacy-key-123456"}' > "$R/config.json"; rm -f "$T/pushes.log"
 runw --test-push; RC=$?
 if [ $RC -eq 0 ] && grep -q '^BARK TEST ACCEPTED 1/1$' "$T/out" && grep -q 'https://api.day.app/legacy-key-123456' "$T/pushes.log" && grep -q 'iOS / macOS：' "$T/pushes.log"; then ok bark-legacy-key; else no bark-legacy-key "rc=$RC"; cat "$T/out"; fi
@@ -831,9 +853,14 @@ if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_PREFIX="$IPRE" APPLE
    && grep -q '{"bark_urls":\["https://api.day.app/key-one-000001","http://bark.lan:8080/key-two-000002"\]}' "$IROOT/config.json" \
    && grep -q '{"systems":{"iOS":true,"iPadOS":false,"macOS":false,"watchOS":true,"tvOS":false,"visionOS":false,"audioOS":false}}' "$IROOT/settings.json" \
    && cmp -s "$IROOT/state.json" "$IPRE/pre-upgrade.json" && [ -f "$IROOT/disabled" ] && ! grep -q 'CHECK COMPLETE' "$IROOT/out"; then ok install-urls-and-systems; else no install-urls-and-systems; cat "$IROOT/out"; fi
-for bad in "--bark-url ftp://x/y" "--bark-url https://api.day.app/k\"x" "--systems iOS,harmonyOS"; do
-  if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" sh "$ISRC/install.sh" --no-cron --no-luci $bad >"$IROOT/out" 2>&1; then no "install-rejects: $bad"; else ok "install-rejects: $bad"; fi
+cp "$IROOT/config.json" "$IPRE/valid-config.json"; cp "$IROOT/settings.json" "$IPRE/valid-settings.json"
+for bad in "--bark-url ftp://x/y" "--bark-url https://api.day.app/k\"x" "--bark-key short" "--bark-url https://api.day.app/" \
+           "--bark-url http://bark.lan:bad/fixture-key" "--bark-url https://api.day.app/fixture-key.bad" "--systems iOS,harmonyOS" "--systems iOS,,watchOS"; do
+  if PATH="$IBIN:$PATH" APPLE_WATCH_ROOT="$IROOT" APPLE_WATCH_TMP="$IROOT/tmp" sh "$ISRC/install.sh" --no-cron --no-luci $bad >"$IROOT/out" 2>&1; then no "install-rejects: $bad"; else ok "install-rejects: $bad"; fi
 done
+if cmp -s "$IROOT/config.json" "$IPRE/valid-config.json" && cmp -s "$IROOT/settings.json" "$IPRE/valid-settings.json"; then
+  ok install-invalid-config-keeps-original
+else no install-invalid-config-keeps-original; fi
 rm -rf "$IROOT" "$IPRE" "$IBIN" "$ISRC"
 
 # ---------- 15. real network dry-run x5 (all four systems) ----------

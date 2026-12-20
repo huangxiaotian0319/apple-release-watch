@@ -272,17 +272,34 @@ local function migrate(state,sources)
 end
 -- Bark targets from config.json: "bark_urls" (links such as https://api.day.app/KEY, or bare keys for the
 -- official server) or the older single "bark_key". Anything after the key in a pasted link is ignored.
+local function bark_link(v)
+  if type(v)~='string' then return end
+  v=v:gsub('^%s+',''):gsub('%s+$','')
+  local scheme,authority,key=v:match('^(https?)://([^/?#%s]+)/([^/?#]+)')
+  if not scheme then scheme,authority,key='https','api.day.app',v end
+  -- Validate the entire first segment. Never turn a typo into a different device's key.
+  if #key<9 or #key>64 or not key:match('^[%w_%-]+$') then return end
+  local host,port=authority:match('^(.+):(%d+)$')
+  if port and (tonumber(port)<1 or tonumber(port)>65535) then return end
+  host=host or authority
+  if not host:match('^[%w_][%w._%-]*$') and not host:match('^%[[%x:.]+%]$') then return end
+  return scheme..'://'..authority:lower(),key
+end
+-- Check all installer inputs before touching an existing config. Read keys from stdin.
+if arg[1]=='--check-bark-urls' then
+  local links=decode(io.read('*a'))
+  if not links or #links==0 then os.exit(1) end
+  for _,link in ipairs(links) do if not bark_link(link) then os.exit(1) end end
+  return
+end
 -- Targets come from "bark_keys" entries {"url","name","systems"}: a key can carry a note name and
 -- choose per system; a system that is not mentioned (or no systems table at all) receives everything.
 -- The older "bark_urls" list and the single "bark_key" still work and mean "receives everything".
 local function bark_targets(config)
   local list,seen={}, {}
   local function add(v,name,systems)
-    if type(v)~='string' then return end
-    v=v:gsub('^%s+',''):gsub('%s+$','')
-    local base,key=v:match('^(https?://[^/%s]+)/([%w_%-]+)')
-    if not base and v:match('^[%w_%-]+$') then base,key='https://api.day.app',v end
-    if base and #key>8 and not seen[base..'/'..key] then
+    local base,key=bark_link(v)
+    if base and not seen[base..'/'..key] then
       seen[base..'/'..key]=true
       list[#list+1]={base=base,key=key,name=type(name)=='string' and name or '',systems=type(systems)=='table' and systems or {}}
     end
@@ -357,7 +374,6 @@ local function push(title,body,url,system,only)
       end
     end
   end
-  if total>0 and accepted==0 then error(table.concat(failures,'；'),0) end
   return accepted,total,failures,missing
 end
 local function backoff(job)
@@ -434,7 +450,7 @@ local enabled,enabled_names=enabled_systems()
 local function manual_push(title,body,url,label)
   local ok,accepted,total,failures=pcall(push,title,body,url)
   if not ok then print('BARK '..label..' FAILED: '..tostring(accepted)); os.exit(1) end
-  print(string.format('BARK %s ACCEPTED %d/%d',label,accepted,total))
+  if accepted>0 then print(string.format('BARK %s ACCEPTED %d/%d',label,accepted,total)) end
   for _,f in ipairs(failures) do print('BARK '..label..' FAILED: '..f) end
   if #failures>0 then os.exit(1) end
 end
@@ -654,8 +670,10 @@ local function deliver(key,job)
     title,system='Apple 系统更新 · '..r.channel,r.system
     body=r.title..'\n渠道：'..r.channel..'\n构建号：'..r.build..'\n发现时间：'..os.date('%Y-%m-%d %H:%M:%S',job.at)..' 北京时间\n来源：'..source
   end
-  local sent,accepted,total,failures,missing=pcall(push,title,body,r.url,system,job.targets)
-  if not sent then
+  local ok,accepted,total,failures,missing=pcall(push,title,body,r.url,system,job.targets)
+  if not ok or (total>0 and accepted==0) then
+    -- Even a total failure has an audience. Never forward their queue to a new key.
+    if ok then job.targets=missing end
     if not job.due then hist('PUSH-FAIL '..source..' | '..label) end
     status.errors=status.errors+1
     log('Push failed: '..label..' (will retry)')
@@ -664,7 +682,7 @@ local function deliver(key,job)
     state.pending=pending
     return 0
   end
-  local partial_retry=job.targets~=nil
+  local partial_retry=state.seen[r.id]
   if accepted<total then
     hist('PUSH-PARTIAL '..label..' | '..accepted..'/'..total..' 个地址收到：'..table.concat(failures,'；'))
     job.targets=missing
