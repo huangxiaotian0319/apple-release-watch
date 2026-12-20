@@ -41,9 +41,16 @@ EOC
 cp packaging/postinst packaging/prerm "$WORK/control/"
 chmod 755 "$WORK/control/postinst" "$WORK/control/prerm"
 
-tar -C "$WORK/data" -czf "$WORK/data.tar.gz" .
-tar -C "$WORK/control" -czf "$WORK/control.tar.gz" ./control ./postinst ./prerm
+# In particular the mode-0700 cron wrapper must belong to root, not the CI user.
+case "$(tar --version 2>/dev/null)" in
+  *bsdtar*) set -- --uid 0 --gid 0 --uname root --gname root ;;
+  *GNU*) set -- --owner=0 --group=0 --numeric-owner ;;
+  *) [ "$(id -u):$(id -g)" = 0:0 ] || { echo 'build as root or use GNU tar or bsdtar' >&2; exit 1; }; set -- ;;
+esac
+export COPYFILE_DISABLE=1
+tar "$@" -C "$WORK/data" -czf "$WORK/data.tar.gz" .
+tar "$@" -C "$WORK/control" -czf "$WORK/control.tar.gz" ./control ./postinst ./prerm
 echo '2.0' > "$WORK/debian-binary"
 mkdir -p dist
-tar -C "$WORK" -czf "$OUT" ./debian-binary ./data.tar.gz ./control.tar.gz
+tar "$@" -C "$WORK" -czf "$OUT" ./debian-binary ./data.tar.gz ./control.tar.gz
 echo "$OUT"
